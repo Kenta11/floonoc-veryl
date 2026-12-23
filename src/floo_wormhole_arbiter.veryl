@@ -1,0 +1,87 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Michael Rogenmoser <michaero@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_wormhole_arbiter.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_wormhole_arbiter #(
+    param NumRoutes: u32  = 1                              ,
+    param flit_t   : type = floo_default_router_pkg::flit_t,
+) (
+    clk_i  : input  clock            ,
+    rst_ni : input  reset            ,
+    valid_i: input  logic <NumRoutes>,
+    ready_o: output logic <NumRoutes>,
+    data_i : input  flit_t<NumRoutes>,
+    valid_o: output logic            ,
+    ready_i: input  logic            ,
+    data_o : output flit_t           ,
+) {
+    import floo_pkg::*;
+
+    type arb_idx_t = logic<common_cells::cc_pkg::idx_width(NumRoutes)>;
+
+    var last_out          : logic    ;
+    var last_q            : logic    ;
+    var selected_idx      : arb_idx_t;
+    var valid_selected_idx: arb_idx_t;
+
+    var valid_d: logic<NumRoutes>;
+    var valid_q: logic<NumRoutes>;
+
+    inst i_rr_arb_packets: common_cells::cc_rr_arb_tree #(
+        NumIn    : NumRoutes,
+        data_t   : logic    ,
+        ExtPrio  : 1'b0     ,
+        AxiVldRdy: 1'b1     ,
+        LockIn   : 1'b1     ,
+        FairArb  : 1'b1     ,
+    ) (
+        clk_i : clk_i             ,
+        rst_ni: rst_ni            ,
+        clr_i : 1'b0              ,
+        rr_i  : '0                ,
+        req_i : valid_d           ,
+        gnt_o : _                 ,
+        data_i: '0                ,
+        req_o : _                 ,
+        gnt_i : ready_i & last_out,
+        data_o: _                 ,
+        idx_o : selected_idx      ,
+    );
+
+    assign valid_selected_idx = if (|valid_i) ? selected_idx : '0;
+
+    assign valid_o = valid_i[valid_selected_idx];
+    assign data_o  = data_i[valid_selected_idx];
+    always_comb {
+        ready_o                     = '0;
+        ready_o[valid_selected_idx] = if (|valid_i) ? ready_i : '0;
+    }
+
+    assign last_out = data_o.hdr.last & valid_o;
+
+    always_comb {
+        valid_d = valid_q;
+        if valid_q == '0 || last_q {
+            valid_d = valid_i;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            valid_q = '0;
+        } else {
+            valid_q = valid_d;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            last_q = '0;
+        } else {
+            last_q = last_out & ready_i;
+        }
+    }
+}

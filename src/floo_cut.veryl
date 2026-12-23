@@ -1,0 +1,80 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_cut.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_cut #(
+    param NumChannels    : u32  = 32'd2,
+    param NumVirtChannels: u32  = 32'd1,
+    param NumPhysChannels: u32  = 32'd1,
+    param NumCuts        : u32  = 32'd1,
+    param flit_t         : type = logic,
+) (
+    clk_i  : input  clock                               ,
+    rst_ni : input  reset                               ,
+    valid_i: input  logic <NumChannels, NumVirtChannels>,
+    ready_o: output logic <NumChannels, NumVirtChannels>,
+    data_i : input  flit_t<NumChannels, NumPhysChannels>,
+    valid_o: output logic <NumChannels, NumVirtChannels>,
+    ready_i: input  logic <NumChannels, NumVirtChannels>,
+    data_o : output flit_t<NumChannels, NumPhysChannels>,
+) {
+    if NumCuts == 0 :gen_no_cuts {
+        assign valid_o = valid_i;
+        assign ready_o = ready_i;
+        assign data_o  = data_i;
+    } else :gen_floo_cuts {
+        var data      : flit_t<NumChannels, NumCuts + 1>                 ;
+        var data_virt : flit_t<NumChannels, NumCuts, NumVirtChannels>    ;
+        var valid     : logic <NumChannels, NumCuts + 1, NumVirtChannels>;
+        var ready     : logic <NumChannels, NumCuts + 1, NumVirtChannels>;
+        var valid_virt: logic <NumChannels, NumCuts, NumVirtChannels>    ;
+        var ready_virt: logic <NumChannels, NumCuts, NumVirtChannels>    ;
+
+        for n in 0..NumChannels :gen_channel {
+            assign data[n][0]        = data_i[n];
+            assign valid[n][0]       = valid_i[n];
+            assign ready[n][NumCuts] = ready_i[n];
+            assign data_o[n]         = data[n][NumCuts];
+            assign valid_o[n]        = valid[n][NumCuts];
+            assign ready_o[n]        = ready[n][0];
+
+            for c in 0..NumCuts :gen_cut {
+                for v in 0..NumVirtChannels :gen_virt {
+                    inst i_floo_spill_reg: common_cells::cc_spill_register #(
+                        data_t: flit_t,
+                        Bypass: 1'b0  ,
+                    ) (
+                        clk_i  : clk_i              ,
+                        rst_ni : rst_ni             ,
+                        clr_i  : 1'b0               ,
+                        valid_i: valid[n][c][v]     ,
+                        ready_o: ready[n][c][v]     ,
+                        data_i : data[n][c]         ,
+                        valid_o: valid_virt[n][c][v],
+                        ready_i: ready_virt[n][c][v],
+                        data_o : data_virt[n][c][v] ,
+                    );
+                }
+
+                inst i_floo_vc_arbiter: floo_vc_arbiter #(
+                    NumVirtChannels: NumVirtChannels,
+                    NumPhysChannels: NumPhysChannels,
+                    flit_t         : flit_t         ,
+                ) (
+                    clk_i   : clk_i           ,
+                    rst_ni  : rst_ni          ,
+                    valid_i : valid_virt[n][c],
+                    ready_o : ready_virt[n][c],
+                    data_i  : data_virt[n][c] ,
+                    data_o  : data[n][c + 1]  ,
+                    valid_o : valid[n][c + 1] ,
+                    ready_i : ready[n][c + 1] ,
+                    credit_i: '0              ,
+                );
+            }
+        }
+    }
+}

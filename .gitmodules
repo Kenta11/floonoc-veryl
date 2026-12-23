@@ -1,0 +1,12 @@
+[submodule "deps/tech_cells_generic"]
+	path = deps/tech_cells_generic
+	url = https://github.com/Kenta11/tech_cells_generic-veryl.git
+[submodule "deps/common_cells"]
+	path = deps/common_cells
+	url = https://github.com/Kenta11/common_cells-veryl.git
+[submodule "deps/axi"]
+	path = deps/axi
+	url = https://github.com/Kenta11/axi-veryl.git
+[submodule "deps/axi_riscv_atomics"]
+	path = deps/axi_riscv_atomics
+	url = https://github.com/Kenta11/axi_riscv_atomics-veryl.git

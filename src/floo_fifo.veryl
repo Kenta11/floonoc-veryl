@@ -1,0 +1,99 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_fifo.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_fifo #(
+    param NumChannels    : u32  = 32'd2,
+    param NumVirtChannels: u32  = 32'd1,
+    param NumPhysChannels: u32  = 32'd1,
+    param FifoDepth      : u32  = 32'd1,
+    param flit_t         : type = logic,
+) (
+    clk_i        : input  clock                               ,
+    rst_ni       : input  reset                               ,
+    test_enable_i: input  logic                               ,
+    valid_i      : input  logic <NumChannels, NumVirtChannels>,
+    ready_o      : output logic <NumChannels, NumVirtChannels>,
+    data_i       : input  flit_t<NumChannels, NumPhysChannels>,
+    valid_o      : output logic <NumChannels, NumVirtChannels>,
+    ready_i      : input  logic <NumChannels, NumVirtChannels>,
+    data_o       : output flit_t<NumChannels, NumPhysChannels>,
+) {
+    if FifoDepth == 0 :gen_no_fifo {
+        assign valid_o = valid_i;
+        assign ready_o = ready_i;
+        assign data_o  = data_i;
+    } else :gen_floo_fifo {
+        if NumPhysChannels == 1 :gen_virt_channels {
+            var ready_in : logic <NumChannels, NumVirtChannels>;
+            var valid_out: logic <NumChannels, NumVirtChannels>;
+            var data_out : flit_t<NumChannels, NumVirtChannels>;
+
+            for n in 0..NumChannels :gen_channel {
+                for v in 0..NumVirtChannels :gen_virt_channel {
+                    #[allow(missing_port)]
+                    inst i_stream_fifo: common_cells::cc_stream_fifo #(
+                        Depth      : FifoDepth,
+                        data_t     : flit_t   ,
+                        FallThrough: 1'b0     ,
+                    ) (
+                        clk_i  : clk_i          ,
+                        rst_ni : rst_ni         ,
+                        flush_i: 1'b0           ,
+                        usage_o: _              ,
+                        data_i : data_i[n]      ,
+                        valid_i: valid_i[n][v]  ,
+                        ready_o: ready_o[n][v]  ,
+                        data_o : data_out[n][v] ,
+                        valid_o: valid_out[n][v],
+                        ready_i: ready_in[n][v] ,
+                    );
+                }
+
+                inst i_floo_vc_arbiter: floo_vc_arbiter #(
+                    NumVirtChannels: NumVirtChannels,
+                    flit_t         : flit_t         ,
+                ) (
+                    clk_i   : clk_i       ,
+                    rst_ni  : rst_ni      ,
+                    valid_i : valid_out[n],
+                    ready_o : ready_in[n] ,
+                    data_i  : data_out[n] ,
+                    data_o  : data_o[n]   ,
+                    valid_o : valid_o[n]  ,
+                    ready_i : ready_i[n]  ,
+                    credit_i: '0          ,
+                );
+            }
+        } else if NumVirtChannels == NumPhysChannels :gen_phys_channels {
+            for n in 0..NumChannels :gen_channel {
+                for v in 0..NumVirtChannels :gen_virt_channel {
+                    #[allow(missing_port)]
+                    inst i_stream_fifo: common_cells::cc_stream_fifo #(
+                        Depth      : FifoDepth,
+                        data_t     : flit_t   ,
+                        FallThrough: 1'b0     ,
+                    ) (
+                        clk_i  : clk_i        ,
+                        rst_ni : rst_ni       ,
+                        flush_i: 1'b0         ,
+                        usage_o: _            ,
+                        data_i : data_i[n][v] ,
+                        valid_i: valid_i[n][v],
+                        ready_o: ready_o[n][v],
+                        data_o : data_o[n][v] ,
+                        valid_o: valid_o[n][v],
+                        ready_i: ready_i[n][v],
+                    );
+                }
+            }
+        } else :gen_not_supported {
+            initial {
+                $fatal(1, "unimplemented");
+            }
+        }
+    }
+}

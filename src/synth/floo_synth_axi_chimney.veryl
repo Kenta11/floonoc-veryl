@@ -1,0 +1,61 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Ported to Veryl from hw/synth/floo_synth_axi_chimney.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_synth_axi_chimney (
+    clk_i        : input  clock                            ,
+    rst_ni       : input  reset                            ,
+    test_enable_i: input  logic                            ,
+    axi_in_req_i : input  floo_synth_axi_pkg::axi_in_req_t ,
+    axi_in_rsp_o : output floo_synth_axi_pkg::axi_in_rsp_t ,
+    axi_out_req_o: output floo_synth_axi_pkg::axi_out_req_t,
+    axi_out_rsp_i: input  floo_synth_axi_pkg::axi_out_rsp_t,
+    id_i         : input  floo_synth_params_pkg::id_t      ,
+    route_table_i: input  floo_synth_params_pkg::route_t<common_cells::cc_pkg::iomsb(
+            floo_synth_params_pkg::RouteCfg.NumRoutes,
+        ) + 1>,
+    floo_req_o: output floo_synth_axi_pkg::floo_req_t,
+    floo_rsp_o: output floo_synth_axi_pkg::floo_rsp_t,
+    floo_req_i: input  floo_synth_axi_pkg::floo_req_t,
+    floo_rsp_i: input  floo_synth_axi_pkg::floo_rsp_t,
+) {
+    import floo_pkg::*;
+    import floo_synth_params_pkg::*;
+    import floo_synth_axi_pkg::*;
+
+    inst i_floo_axi_chimney: floo_axi_chimney #(
+        AxiCfg       : AxiCfg       ,
+        ChimneyCfg   : ChimneyCfg   ,
+        RouteCfg     : RouteCfg     ,
+        AtopSupport  : AtopSupport  ,
+        MaxAtomicTxns: MaxAtomicTxns,
+        id_t         : id_t         ,
+        route_t      : route_t      ,
+        dst_t        : route_t      ,
+        hdr_t        : hdr_t        ,
+        axi_in_req_t : axi_in_req_t ,
+        axi_in_rsp_t : axi_in_rsp_t ,
+        axi_out_req_t: axi_out_req_t,
+        axi_out_rsp_t: axi_out_rsp_t,
+        floo_req_t   : floo_req_t   ,
+        floo_rsp_t   : floo_rsp_t   ,
+    ) (
+        clk_i        : clk_i        ,
+        rst_ni       : rst_ni       ,
+        test_enable_i: test_enable_i,
+        sram_cfg_i   : '0           ,
+        axi_in_req_i : axi_in_req_i ,
+        axi_in_rsp_o : axi_in_rsp_o ,
+        axi_out_req_o: axi_out_req_o,
+        axi_out_rsp_i: axi_out_rsp_i,
+        id_i         : id_i         ,
+        route_table_i: route_table_i,
+        floo_req_o   : floo_req_o   ,
+        floo_rsp_o   : floo_rsp_o   ,
+        floo_req_i   : floo_req_i   ,
+        floo_rsp_i   : floo_rsp_i   ,
+    );
+}

@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: SHL-0.51
+
+package floo_default_router_pkg {
+    struct id_t {
+        x      : logic<2>,
+        y      : logic<2>,
+        port_id: logic   ,
+    }
+
+    type collect_op_t = logic<3>;
+
+    struct hdr_t {
+        rob_req        : logic             ,
+        rob_idx        : logic             ,
+        dst_id         : id_t              ,
+        collective_mask: id_t              ,
+        src_id         : id_t              ,
+        last           : logic             ,
+        atop           : logic             ,
+        axi_ch         : floo_pkg::axi_ch_e,
+        collective_op  : collect_op_t      ,
+    }
+
+    struct flit_t {
+        hdr    : hdr_t    ,
+        payload: logic<64>,
+    }
+
+    struct red_req_chan_t {
+        op      : collect_op_t    ,
+        operand1: logic       <64>,
+        operand2: logic       <64>,
+    }
+
+    struct red_rsp_chan_t {
+        result: logic<64>,
+    }
+
+    struct red_req_t {
+        valid: logic         ,
+        ready: logic         ,
+        req  : red_req_chan_t,
+    }
+
+    struct red_rsp_t {
+        valid: logic         ,
+        ready: logic         ,
+        rsp  : red_rsp_chan_t,
+    }
+
+    struct floo_req_t {
+        valid : logic ,
+        ready : logic ,
+        credit: logic ,
+        req   : flit_t,
+    }
+
+    struct floo_rsp_t {
+        valid : logic ,
+        ready : logic ,
+        credit: logic ,
+        rsp   : flit_t,
+    }
+
+    struct floo_wide_t {
+        valid : logic <2>,
+        ready : logic <2>,
+        credit: logic <2>,
+        wide  : flit_t   ,
+    }
+
+    const AxiCfg    : floo_pkg::axi_cfg_t = floo_pkg::axi_cfg_t'{
+        AddrWidth : 64,
+        DataWidth : 64,
+        UserWidth : 1 ,
+        InIdWidth : 4 ,
+        OutIdWidth: 4
+    };
+}

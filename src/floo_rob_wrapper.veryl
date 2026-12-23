@@ -1,0 +1,160 @@
+// Copyright 2023 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Author: Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_rob_wrapper.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_rob_wrapper #(
+    param RoBType       : floo_pkg::rob_type_e = floo_pkg::rob_type_e::NormalRoB,
+    param MaxRoTxnsPerId: u32                  = 32'd32                         ,
+    param OnlyMetaData  : bit                  = 1'b0                           ,
+    param RoBSize       : u32                  = 32'd64                         ,
+    param ax_len_t      : type                 = logic                          ,
+    param ax_id_t       : type                 = logic                          ,
+    param rsp_chan_t    : type                 = axi::axi_default_pkg::r_chan_t ,
+    param rsp_data_t    : type                 = logic<8>                       ,
+    param rsp_meta_t    : type                 = floo_default_ni_pkg::rob_meta_t,
+    param rob_idx_t     : type                 = logic                          ,
+    param dest_t        : type                 = logic                          ,
+    param sram_cfg_t    : type                 = logic                          ,
+) (
+    clk_i        : input  clock     ,
+    rst_ni       : input  reset     ,
+    sram_cfg_i   : input  sram_cfg_t,
+    ax_valid_i   : input  logic     ,
+    ax_ready_o   : output logic     ,
+    ax_len_i     : input  ax_len_t  ,
+    ax_id_i      : input  ax_id_t   ,
+    ax_dest_i    : input  dest_t    ,
+    ax_valid_o   : output logic     ,
+    ax_ready_i   : input  logic     ,
+    ax_rob_req_o : output logic     ,
+    ax_rob_idx_o : output rob_idx_t ,
+    rsp_valid_i  : input  logic     ,
+    rsp_ready_o  : output logic     ,
+    rsp_i        : input  rsp_chan_t,
+    rsp_rob_req_i: input  logic     ,
+    rsp_rob_idx_i: input  rob_idx_t ,
+    rsp_last_i   : input  logic     ,
+    rsp_valid_o  : output logic     ,
+    rsp_ready_i  : input  logic     ,
+    rsp_o        : output rsp_chan_t,
+) {
+    import floo_pkg::*;
+    import floo_pkg::rob_type_e::*;
+
+    if RoBType == NormalRoB :gen_normal_rob {
+        inst i_rob: floo_rob #(
+            RoBSize       : RoBSize       ,
+            MaxRoTxnsPerId: MaxRoTxnsPerId,
+            OnlyMetaData  : OnlyMetaData  ,
+            ax_len_t      : ax_len_t      ,
+            ax_id_t       : ax_id_t       ,
+            rsp_chan_t    : rsp_chan_t    ,
+            rsp_data_t    : rsp_data_t    ,
+            rsp_meta_t    : rsp_meta_t    ,
+            rob_idx_t     : rob_idx_t     ,
+            dest_t        : dest_t        ,
+            sram_cfg_t    : sram_cfg_t    ,
+        ) (
+            clk_i          ,
+            rst_ni         ,
+            sram_cfg_i     ,
+            ax_valid_i     ,
+            ax_ready_o     ,
+            ax_len_i       ,
+            ax_id_i        ,
+            ax_dest_i      ,
+            ax_valid_o     ,
+            ax_ready_i     ,
+            ax_rob_req_o   ,
+            ax_rob_idx_o   ,
+            rsp_valid_i    ,
+            rsp_ready_o    ,
+            rsp_i          ,
+            rsp_rob_req_i  ,
+            rsp_rob_idx_i  ,
+            rsp_last_i     ,
+            rsp_valid_o    ,
+            rsp_ready_i    ,
+            rsp_o          ,
+        );
+    } else if RoBType == SimpleRoB :gen_simpl_rob {
+        inst i_rob: floo_simple_rob #(
+            RoBSize     : RoBSize     ,
+            OnlyMetaData: OnlyMetaData,
+            ax_len_t    : ax_len_t    ,
+            rsp_chan_t  : rsp_chan_t  ,
+            rsp_data_t  : rsp_data_t  ,
+            rsp_meta_t  : rsp_meta_t  ,
+            rob_idx_t   : rob_idx_t   ,
+            dest_t      : dest_t      ,
+            sram_cfg_t  : sram_cfg_t  ,
+        ) (
+            clk_i          ,
+            rst_ni         ,
+            sram_cfg_i     ,
+            ax_valid_i     ,
+            ax_ready_o     ,
+            ax_len_i       ,
+            ax_dest_i      ,
+            ax_valid_o     ,
+            ax_ready_i     ,
+            ax_rob_req_o   ,
+            ax_rob_idx_o   ,
+            rsp_valid_i    ,
+            rsp_ready_o    ,
+            rsp_i          ,
+            rsp_rob_req_i  ,
+            rsp_rob_idx_i  ,
+            rsp_last_i     ,
+            rsp_valid_o    ,
+            rsp_ready_i    ,
+            rsp_o          ,
+        );
+    } else if RoBType == NoRoB :gen_no_rob {
+        const AxiIdBits   : u32 = $bits(ax_id_t);
+        const CounterWidth: u32 = $clog2(MaxRoTxnsPerId);
+
+        var push        : logic ;
+        var pop         : logic ;
+        var counter_full: logic ;
+        var in_flight   : logic ;
+        var prev_dest   : dest_t;
+
+        assign push = ax_valid_i && (!in_flight || ax_dest_i == prev_dest) && !counter_full;
+        assign pop  = rsp_valid_i && rsp_last_i;
+
+        assign ax_valid_o = push;
+        assign ax_ready_o = push && ax_ready_i;
+
+        assign ax_rob_req_o = 1'b1;
+        assign ax_rob_idx_o = '0;
+
+        assign rsp_ready_o = rsp_ready_i;
+        assign rsp_valid_o = rsp_valid_i;
+        assign rsp_o       = rsp_i;
+
+        inst i_axi_demux_id_counters: axi::axi_demux_id_counters #(
+            AxiIdBits        : AxiIdBits   ,
+            CounterWidth     : CounterWidth,
+            mst_port_select_t: dest_t      ,
+        ) (
+            clk_i                                           ,
+            rst_ni                                          ,
+            lookup_axi_id_i             : ax_id_i           ,
+            lookup_mst_select_o         : prev_dest         ,
+            lookup_mst_select_occupied_o: in_flight         ,
+            full_o                      : counter_full      ,
+            push_axi_id_i               : ax_id_i           ,
+            push_mst_select_i           : ax_dest_i         ,
+            push_i                      : push && ax_ready_i,
+            inject_axi_id_i             : '0                ,
+            inject_i                    : 1'b0              ,
+            pop_axi_id_i                : rsp_i.id          ,
+            pop_i                       : pop && rsp_ready_i,
+            any_outstanding_trx_o       : _                 ,
+        );
+    } else :gen_error {}
+}

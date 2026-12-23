@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: SHL-0.51
+
+module floo_link_src #(
+    param DIR : u32     = 4            ,
+    param SEED: bit<32> = 32'h1234_5678,
+) (
+    clk_i     : input  clock     ,
+    rst_ni    : input  reset     ,
+    ready_i   : input  logic     ,
+    valid_o   : output logic     ,
+    last_o    : output logic     ,
+    dst_x_o   : output logic<2>  ,
+    dst_y_o   : output logic<2>  ,
+    src_o     : output logic<5>  ,
+    ch_o      : output logic<3>  ,
+    rnd_o     : output logic<256>,
+    sink_rdy_o: output logic     ,
+) {
+    var rng      : logic<32>;
+    var remaining: logic<2> ;
+
+    let r1      : logic<32> = rng ^ (rng << 13);
+    let r2      : logic<32> = r1 ^ (r1 >> 17);
+    let r3      : logic<32> = r2 ^ (r2 << 5);
+    let accepted: logic     = valid_o && ready_i;
+    let busy    : logic     = valid_o && !ready_i;
+    let more    : logic     = accepted && remaining != 2'd0;
+    let start   : logic     = !busy && !more && r3[1:0] != 2'd0;
+    let lo      : logic<2>  = {1'b0, r3[2]};
+    let hi      : logic<2>  = 2'd1 + {1'b0, r3[3]} + {1'b0, r3[4]};
+    let new_x   : logic<2>  = if DIR == 0 || DIR == 2 ? 2'd1 : if DIR == 1 ? lo : if DIR == 3 ? hi : r3[6:5];
+    let new_y   : logic<2>  = if DIR == 0 ? lo : if DIR == 2 ? hi : r3[8:7];
+    let length  : logic<2>  = r3[10:9];
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            rng        = SEED;
+            remaining  = 2'd0;
+            valid_o    = 1'b0;
+            last_o     = 1'b0;
+            dst_x_o    = 2'd0;
+            dst_y_o    = 2'd0;
+            src_o      = 5'd0;
+            ch_o       = 3'd0;
+            rnd_o      = 256'd0;
+            sink_rdy_o = 1'b0;
+        } else {
+            rng        = r3;
+            sink_rdy_o = r3[20] | r3[21];
+            if more {
+                valid_o   = 1'b1;
+                last_o    = remaining == 2'd1;
+                remaining = remaining - 2'd1;
+                rnd_o     = {rnd_o[223:0], r3};
+            } else if start {
+                valid_o   = 1'b1;
+                last_o    = length == 2'd0;
+                remaining = length;
+                dst_x_o   = new_x;
+                dst_y_o   = new_y;
+                src_o     = r3[15:11];
+                ch_o      = {1'b0, r3[17:16]};
+                rnd_o     = {rnd_o[223:0], r3};
+            } else if accepted {
+                valid_o = 1'b0;
+            }
+        }
+    }
+}

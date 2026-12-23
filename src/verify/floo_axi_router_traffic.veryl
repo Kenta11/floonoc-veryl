@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: SHL-0.51
+
+module floo_axi_router_traffic #(
+    param SEED: bit<32> = 32'd1,
+) (
+    clk_i     : input  clock                            ,
+    rst_ni    : input  reset                            ,
+    floo_req_o: input  floo_synth_axi_pkg::floo_req_t<5>,
+    floo_rsp_o: input  floo_synth_axi_pkg::floo_rsp_t<5>,
+    floo_req_i: output floo_synth_axi_pkg::floo_req_t<5>,
+    floo_rsp_i: output floo_synth_axi_pkg::floo_rsp_t<5>,
+) {
+    for p in 0..5 :g_port {
+        var q_valid: logic     ;
+        var q_last : logic     ;
+        var q_x    : logic<2>  ;
+        var q_y    : logic<2>  ;
+        var q_src  : logic<5>  ;
+        var q_ch   : logic<3>  ;
+        var q_rnd  : logic<256>;
+        var q_rdy  : logic     ;
+        var s_valid: logic     ;
+        var s_last : logic     ;
+        var s_x    : logic<2>  ;
+        var s_y    : logic<2>  ;
+        var s_src  : logic<5>  ;
+        var s_ch   : logic<3>  ;
+        var s_rnd  : logic<256>;
+        var s_rdy  : logic     ;
+
+        inst u_req: floo_link_src #(
+            DIR : p                               ,
+            SEED: SEED ^ (32'h9e37_79b9 * (p + 1)),
+        ) (
+            clk_i                          ,
+            rst_ni                         ,
+            ready_i   : floo_req_o[p].ready,
+            valid_o   : q_valid            ,
+            last_o    : q_last             ,
+            dst_x_o   : q_x                ,
+            dst_y_o   : q_y                ,
+            src_o     : q_src              ,
+            ch_o      : q_ch               ,
+            rnd_o     : q_rnd              ,
+            sink_rdy_o: q_rdy              ,
+        );
+
+        inst u_rsp: floo_link_src #(
+            DIR : p                               ,
+            SEED: SEED ^ (32'h7f4a_7c15 * (p + 1)),
+        ) (
+            clk_i                          ,
+            rst_ni                         ,
+            ready_i   : floo_rsp_o[p].ready,
+            valid_o   : s_valid            ,
+            last_o    : s_last             ,
+            dst_x_o   : s_x                ,
+            dst_y_o   : s_y                ,
+            src_o     : s_src              ,
+            ch_o      : s_ch               ,
+            rnd_o     : s_rnd              ,
+            sink_rdy_o: s_rdy              ,
+        );
+
+        always_comb {
+            floo_req_i[p]                          = '0;
+            floo_req_i[p].valid                    = q_valid;
+            floo_req_i[p].ready                    = q_rdy;
+            floo_req_i[p].req.generic.payload      = q_rnd as floo_synth_axi_pkg::floo_req_payload_t;
+            floo_req_i[p].req.generic.hdr.dst_id.x = q_x;
+            floo_req_i[p].req.generic.hdr.dst_id.y = q_y;
+            floo_req_i[p].req.generic.hdr.src_id   = q_src as floo_synth_params_pkg::id_t;
+            floo_req_i[p].req.generic.hdr.last     = q_last;
+            floo_req_i[p].req.generic.hdr.axi_ch   = q_ch as floo_pkg::axi_ch_e;
+            floo_rsp_i[p]                          = '0;
+            floo_rsp_i[p].valid                    = s_valid;
+            floo_rsp_i[p].ready                    = s_rdy;
+            floo_rsp_i[p].rsp.generic.payload      = s_rnd as floo_synth_axi_pkg::floo_rsp_payload_t;
+            floo_rsp_i[p].rsp.generic.hdr.dst_id.x = s_x;
+            floo_rsp_i[p].rsp.generic.hdr.dst_id.y = s_y;
+            floo_rsp_i[p].rsp.generic.hdr.src_id   = s_src as floo_synth_params_pkg::id_t;
+            floo_rsp_i[p].rsp.generic.hdr.last     = s_last;
+            floo_rsp_i[p].rsp.generic.hdr.axi_ch   = (s_ch + 3'd3) as floo_pkg::axi_ch_e;
+        }
+    }
+}

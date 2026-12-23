@@ -1,0 +1,257 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_simple_rob.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_simple_rob #(
+    param OnlyMetaData: bit  = 1'b0                           ,
+    param RoBSize     : u32  = 32'd64                         ,
+    param ax_len_t    : type = logic                          ,
+    param rsp_chan_t  : type = axi::axi_default_pkg::r_chan_t ,
+    param rsp_data_t  : type = logic<8>                       ,
+    param rsp_meta_t  : type = floo_default_ni_pkg::rob_meta_t,
+    param rob_idx_t   : type = logic<$clog2(RoBSize)>         ,
+    param dest_t      : type = logic                          ,
+    param sram_cfg_t  : type = logic                          ,
+    const rob_flag_t  : type = logic<RoBSize>                 ,
+) (
+    clk_i        : input  clock     ,
+    rst_ni       : input  reset     ,
+    sram_cfg_i   : input  sram_cfg_t,
+    ax_valid_i   : input  logic     ,
+    ax_ready_o   : output logic     ,
+    ax_len_i     : input  ax_len_t  ,
+    ax_dest_i    : input  dest_t    ,
+    ax_valid_o   : output logic     ,
+    ax_ready_i   : input  logic     ,
+    ax_rob_req_o : output logic     ,
+    ax_rob_idx_o : output rob_idx_t ,
+    rsp_valid_i  : input  logic     ,
+    rsp_ready_o  : output logic     ,
+    rsp_i        : input  rsp_chan_t,
+    rsp_rob_req_i: input  logic     ,
+    rsp_rob_idx_i: input  rob_idx_t ,
+    rsp_last_i   : input  logic     ,
+    rsp_valid_o  : output logic     ,
+    rsp_ready_i  : input  logic     ,
+    rsp_o        : output rsp_chan_t,
+) {
+    var read_pointer_q : rob_idx_t                               ;
+    var read_pointer_d : rob_idx_t                               ;
+    var write_pointer_q: rob_idx_t                               ;
+    var write_pointer_d: rob_idx_t                               ;
+    var status_cnt_q   : logic              <$clog2(RoBSize) + 1>;
+    var status_cnt_d   : logic              <$clog2(RoBSize) + 1>;
+    var free_entries   : logic              <$clog2(RoBSize) + 1>;
+    var rob_meta_q     : rsp_meta_t         <RoBSize>            ;
+    var rob_meta_d     : rsp_meta_t         <RoBSize>            ;
+    var rob_meta       : rsp_meta_t                              ;
+    var rsp_burst_cnt_q: rob_idx_t                               ;
+    var rsp_burst_cnt_d: rob_idx_t                               ;
+    var rob_valid_q    : rob_flag_t                              ;
+    var rob_valid_d    : rob_flag_t                              ;
+    var ax_len         : axi::axi_pkg::len_t                     ;
+
+    enum rob_state_e: logic {
+        RoBWrite,
+        RoBRead,
+    }
+    var rob_state_q: rob_state_e;
+    var rob_state_d: rob_state_e;
+
+    var rob_req        : logic     ;
+    var rob_wen        : logic     ;
+    var rob_addr       : rob_idx_t ;
+    var rob_addr_q     : rob_idx_t ;
+    var rob_wdata      : rsp_data_t;
+    var rob_rdata      : rsp_data_t;
+    var rsp_out_valid_q: logic     ;
+    var rsp_out_valid_d: logic     ;
+
+    if !OnlyMetaData :gen_rob_sram {
+        inst i_reorder_buffer: tech_cells_generic::tc_sram_impl #(
+            NumWords : RoBSize          ,
+            DataWidth: $bits(rsp_data_t),
+            NumPorts : 1                ,
+            impl_in_t: sram_cfg_t       ,
+        ) (
+            clk_i  : clk_i     ,
+            rst_ni : rst_ni    ,
+            impl_i : sram_cfg_i,
+            impl_o : _         ,
+            req_i  : rob_req   ,
+            addr_i : rob_addr  ,
+            be_i   : '1        ,
+            wdata_i: rob_wdata ,
+            we_i   : rob_wen   ,
+            rdata_o: rob_rdata ,
+        );
+    } else :gen_no_rob_sram {
+        assign rob_rdata = '0;
+    }
+
+    assign free_entries = RoBSize - status_cnt_q;
+    assign ax_len       = if (OnlyMetaData) ? 1 : ax_len_i + 1'b1;
+
+    always_comb {
+        read_pointer_d  = read_pointer_q;
+        write_pointer_d = write_pointer_q;
+        status_cnt_d    = status_cnt_q;
+
+        ax_ready_o   = 1'b0;
+        ax_valid_o   = 1'b0;
+        ax_rob_req_o = 1'b1;
+        ax_rob_idx_o = '0;
+        rsp_ready_o  = '0;
+        rsp_valid_o  = rsp_out_valid_q;
+
+        rob_req     = 1'b0;
+        rob_wen     = 1'b0;
+        rob_addr    = '0;
+        rob_valid_d = rob_valid_q;
+        rob_meta_d  = rob_meta_q;
+
+        rob_state_d     = rob_state_q;
+        rsp_burst_cnt_d = rsp_burst_cnt_q;
+        rsp_out_valid_d = '0;
+
+        if ax_valid_i && free_entries >= ax_len {
+            ax_valid_o   = 1'b1;
+            ax_rob_idx_o = write_pointer_q;
+            if ax_ready_i {
+                ax_ready_o = 1'b1;
+                if write_pointer_q + ax_len >= RoBSize {
+                    write_pointer_d = write_pointer_q + ax_len - RoBSize;
+                } else {
+                    write_pointer_d = write_pointer_q + ax_len;
+                }
+                status_cnt_d = status_cnt_q + ax_len;
+            }
+        }
+
+        case rob_state_q {
+            rob_state_e::RoBWrite: {
+                if rsp_valid_i {
+                    rsp_ready_o           = 1'b1;
+                    rob_req               = 1'b1;
+                    rob_wen               = 1'b1;
+                    rob_addr              = rsp_rob_idx_i + rsp_burst_cnt_q;
+                    rob_meta_d[rob_addr]  = rob_meta;
+                    rob_valid_d[rob_addr] = 1'b1;
+                    rsp_burst_cnt_d       = if (rsp_last_i) ? '0 : rsp_burst_cnt_q + 1'b1;
+                }
+
+                if rsp_last_i && rob_valid_d[read_pointer_q] {
+                    rob_state_d     = rob_state_e::RoBRead;
+                    rsp_burst_cnt_d = '0;
+                }
+            }
+            rob_state_e::RoBRead: {
+                if rob_valid_q[read_pointer_q] {
+                    rob_req         = 1'b1;
+                    rsp_out_valid_d = 1'b1;
+                    if rsp_valid_o && rsp_ready_i {
+                        rob_valid_d[read_pointer_q] = 1'b0;
+                        if read_pointer_q + 1'b1 >= RoBSize {
+                            read_pointer_d = read_pointer_q + 1'b1 - RoBSize;
+                        } else {
+                            read_pointer_d = read_pointer_q + 1'b1;
+                        }
+                        status_cnt_d -= 1;
+                    }
+                    rob_addr = read_pointer_d;
+                } else {
+                    rsp_valid_o = 1'b0;
+                    rob_state_d = rob_state_e::RoBWrite;
+                }
+            }
+            default: {}
+        }
+    }
+
+    if OnlyMetaData :gen_b_rsp {
+        assign rob_meta = rsp_i;
+        assign rsp_o    = rob_meta_q[rob_addr_q];
+    } else :gen_r_rsp {
+        always_comb {
+            rob_meta.id   = rsp_i.id;
+            rob_meta.user = rsp_i.user;
+            rob_meta.last = rsp_i.last;
+            rob_meta.resp = rsp_i.resp;
+        }
+        always_comb {
+            rsp_o.data = rob_rdata;
+            rsp_o.id   = rob_meta_q[rob_addr_q].id;
+            rsp_o.user = rob_meta_q[rob_addr_q].user;
+            rsp_o.last = rob_meta_q[rob_addr_q].last;
+            rsp_o.resp = rob_meta_q[rob_addr_q].resp;
+        }
+        assign rob_wdata = rsp_i.data;
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            read_pointer_q = '0;
+        } else {
+            read_pointer_q = read_pointer_d;
+        }
+    }
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            write_pointer_q = '0;
+        } else {
+            write_pointer_q = write_pointer_d;
+        }
+    }
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            status_cnt_q = '0;
+        } else {
+            status_cnt_q = status_cnt_d;
+        }
+    }
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            rsp_burst_cnt_q = '0;
+        } else {
+            rsp_burst_cnt_q = rsp_burst_cnt_d;
+        }
+    }
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            rob_valid_q = '0;
+        } else {
+            rob_valid_q = rob_valid_d;
+        }
+    }
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            rob_addr_q = '0;
+        } else {
+            rob_addr_q = rob_addr;
+        }
+    }
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            rob_meta_q = '0;
+        } else if rob_req && rob_wen {
+            rob_meta_q = rob_meta_d;
+        }
+    }
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            rob_state_q = rob_state_e::RoBWrite;
+        } else {
+            rob_state_q = rob_state_d;
+        }
+    }
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            rsp_out_valid_q = '0;
+        } else {
+            rsp_out_valid_q = rsp_out_valid_d;
+        }
+    }
+}

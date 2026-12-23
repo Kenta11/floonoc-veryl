@@ -1,0 +1,152 @@
+// Copyright 2025 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Author:
+// - Lorenzo Leone <lleone@iis.ee.ethz.ch>
+// - Chen Wu <chenwu@student.ethz.ch>
+// - Raphael Roth <raroth@student.ethz.ch>
+// Ported to Veryl from hw/floo_route_xymask.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_route_xymask #(
+    param NumRoutes: u32                    = 5                                ,
+    param FwdMode  : bit                    = 1'b1                             ,
+    param RouteAlgo: floo_pkg::route_algo_e = floo_pkg::route_algo_e::XYRouting,
+    param flit_t   : type                   = floo_default_router_pkg::flit_t  ,
+    param id_t     : type                   = floo_default_router_pkg::id_t    ,
+) (
+    channel_i  : input  flit_t           ,
+    xy_id_i    : input  id_t             ,
+    route_sel_o: output logic <NumRoutes>,
+) {
+    import floo_pkg::*;
+    import floo_pkg::route_algo_e::*;
+    import floo_pkg::route_direction_e::*;
+
+    var route_output        : logic<NumRoutes>;
+    var route_expected_input: logic<NumRoutes>;
+
+    var dst_id: id_t;
+    var src_id: id_t;
+    var mask  : id_t;
+
+    var dst_id_max: id_t;
+    var dst_id_min: id_t;
+    var src_id_max: id_t;
+    var src_id_min: id_t;
+
+    var x_matched_output        : logic;
+    var y_matched_output        : logic;
+    var x_matched_expected_input: logic;
+    var y_matched_expected_input: logic;
+
+    assign dst_id = channel_i.hdr.dst_id;
+    assign src_id = channel_i.hdr.src_id;
+    assign mask   = channel_i.hdr.collective_mask;
+
+    assign dst_id_max.x = dst_id.x | mask.x;
+    assign dst_id_max.y = dst_id.y | mask.y;
+    assign dst_id_min.x = dst_id.x & (~mask.x);
+    assign dst_id_min.y = dst_id.y & (~mask.y);
+
+    assign src_id_max.x = src_id.x | mask.x;
+    assign src_id_max.y = src_id.y | mask.y;
+    assign src_id_min.x = src_id.x & (~mask.x);
+    assign src_id_min.y = src_id.y & (~mask.y);
+
+    assign x_matched_output = &(mask.x | ~(xy_id_i.x ^ dst_id.x));
+    assign y_matched_output = &(mask.y | ~(xy_id_i.y ^ dst_id.y));
+
+    assign x_matched_expected_input = &(mask.x | ~(xy_id_i.x ^ src_id.x));
+    assign y_matched_expected_input = &(mask.y | ~(xy_id_i.y ^ src_id.y));
+
+    if FwdMode :gen_output_mask {
+        always_comb {
+            route_output = '0;
+            if x_matched_output && y_matched_output {
+                route_output[Eject] = 1'b1;
+            }
+            if RouteAlgo == XYRouting {
+                if xy_id_i.y == src_id.y {
+                    if xy_id_i.x >= src_id.x && xy_id_i.x <: dst_id_max.x {
+                        route_output[East] = 1;
+                    }
+                    if xy_id_i.x <= src_id.x && xy_id_i.x >: dst_id_min.x {
+                        route_output[West] = 1;
+                    }
+                }
+                if x_matched_output {
+                    if xy_id_i.y >= src_id.y && xy_id_i.y <: dst_id_max.y {
+                        route_output[North] = 1;
+                    }
+                    if xy_id_i.y <= src_id.y && xy_id_i.y >: dst_id_min.y {
+                        route_output[South] = 1;
+                    }
+                }
+            } else {
+                if xy_id_i.x == src_id.x {
+                    if xy_id_i.y >= src_id.y && xy_id_i.y <: dst_id_max.y {
+                        route_output[North] = 1;
+                    }
+                    if xy_id_i.y <= src_id.y && xy_id_i.y >: dst_id_min.y {
+                        route_output[South] = 1;
+                    }
+                }
+                if y_matched_output {
+                    if xy_id_i.x >= src_id.x && xy_id_i.x <: dst_id_max.x {
+                        route_output[East] = 1;
+                    }
+                    if xy_id_i.x <= src_id.x && xy_id_i.x >: dst_id_min.x {
+                        route_output[West] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if !FwdMode :gen_expected_input_mask {
+        always_comb {
+            route_expected_input = '0;
+            if x_matched_expected_input && y_matched_expected_input {
+                route_expected_input[Eject] = 1'b1;
+            }
+            if RouteAlgo == XYRouting {
+                if xy_id_i.x == dst_id.x {
+                    if (xy_id_i.y >= dst_id.y) && (xy_id_i.y <: src_id_max.y) {
+                        route_expected_input[North] = 1'b1;
+                    }
+                    if (xy_id_i.y <= dst_id.y) && (xy_id_i.y >: src_id_min.y) {
+                        route_expected_input[South] = 1'b1;
+                    }
+                }
+                if y_matched_expected_input {
+                    if (xy_id_i.x >= dst_id.x) && (xy_id_i.x <: src_id_max.x) {
+                        route_expected_input[East] = 1'b1;
+                    }
+                    if (xy_id_i.x <= dst_id.x) && (xy_id_i.x >: src_id_min.x) {
+                        route_expected_input[West] = 1'b1;
+                    }
+                }
+            } else {
+                if xy_id_i.y == dst_id.y {
+                    if (xy_id_i.x >= dst_id.x) && (xy_id_i.x <: src_id_max.x) {
+                        route_expected_input[East] = 1'b1;
+                    }
+                    if (xy_id_i.x <= dst_id.x) && (xy_id_i.x >: src_id_min.x) {
+                        route_expected_input[West] = 1'b1;
+                    }
+                }
+                if x_matched_expected_input {
+                    if (xy_id_i.y >= dst_id.y) && (xy_id_i.y <: src_id_max.y) {
+                        route_expected_input[North] = 1'b1;
+                    }
+                    if (xy_id_i.y <= dst_id.y) && (xy_id_i.y >: src_id_min.y) {
+                        route_expected_input[South] = 1'b1;
+                    }
+                }
+            }
+        }
+    }
+
+    assign route_sel_o = if (FwdMode) ? route_output : route_expected_input;
+}

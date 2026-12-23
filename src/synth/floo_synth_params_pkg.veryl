@@ -1,0 +1,1410 @@
+// Copyright 2024 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Ported to Veryl from hw/synth/floo_synth_params_pkg.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+package floo_synth_params_pkg {
+    import floo_pkg::*;
+
+    const InFifoDepth : u32 = 2;
+    const OutFifoDepth: u32 = 2;
+
+    const RouteCfg     : floo_pkg::route_cfg_t = floo_pkg::route_cfg_t'{
+        RouteAlgo    : floo_pkg::route_algo_e::XYRouting,
+        UseIdTable   : 0                                ,
+        XYAddrOffsetX: 16                               ,
+        XYAddrOffsetY: 20                               ,
+        ..default('0)
+    };
+
+    const AtopSupport  : bit = 1'b1;
+    const MaxAtomicTxns: u32 = 4;
+
+    const ChimneyCfg  : floo_pkg::chimney_cfg_t = floo_pkg::chimney_cfg_t'{
+        EnSbrPort   : 1'b1                       ,
+        EnMgrPort   : 1'b1                       ,
+        MaxTxns     : 32                         ,
+        MaxUniqueIds: 1                          ,
+        MaxTxnsPerId: 32                         ,
+        BRoBType    : floo_pkg::rob_type_e::NoRoB,
+        BRoBSize    : 0                          ,
+        RRoBType    : floo_pkg::rob_type_e::NoRoB,
+        RRoBSize    : 0                          ,
+        CutAx       : 1'b0                       ,
+        CutOup      : 1'b0                       ,
+        CutRsp      : 1'b0
+    };
+
+    type x_bits_t = logic<2>;
+    type y_bits_t = logic<2>;
+
+    struct id_t {
+        x      : x_bits_t,
+        y      : y_bits_t,
+        port_id: logic   ,
+    }
+
+    type route_t = logic;
+
+    const NumNarrowSeqOps: u32 = 4;
+    const NumWideSeqOps  : u32 = 4;
+    const NumCollectOps  : u32 = floo_pkg::NumReservedCollectOps + NumNarrowSeqOps + NumWideSeqOps;
+
+    type collect_op_t = logic<$clog2(NumCollectOps)>;
+}
+
+package floo_synth_axi_pkg {
+    import floo_synth_params_pkg::*;
+
+    const AxiCfg    : floo_pkg::axi_cfg_t = floo_pkg::axi_cfg_t'{
+        AddrWidth : 32,
+        DataWidth : 64,
+        UserWidth : 1 ,
+        InIdWidth : 3 ,
+        OutIdWidth: 3
+    };
+
+    struct hdr_t {
+        rob_req        : logic             ,
+        rob_idx        : logic             ,
+        dst_id         : id_t              ,
+        collective_mask: logic             ,
+        src_id         : id_t              ,
+        last           : logic             ,
+        atop           : logic             ,
+        axi_ch         : floo_pkg::axi_ch_e,
+        collective_op  : logic             ,
+    }
+
+    type axi_addr_t   = logic<AxiCfg.AddrWidth>                                  ;
+    type axi_in_id_t  = logic<common_cells::cc_pkg::iomsb(AxiCfg.InIdWidth) + 1> ;
+    type axi_out_id_t = logic<common_cells::cc_pkg::iomsb(AxiCfg.OutIdWidth) + 1>;
+    type axi_user_t   = logic<common_cells::cc_pkg::iomsb(AxiCfg.UserWidth) + 1> ;
+    type axi_data_t   = logic<AxiCfg.DataWidth>                                  ;
+    type axi_strb_t   = logic<AxiCfg.DataWidth / 8>                              ;
+
+    struct axi_in_aw_chan_t {
+        id    : axi_in_id_t           ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_user_t            ,
+    }
+
+    struct axi_in_w_chan_t {
+        data: axi_data_t,
+        strb: axi_strb_t,
+        last: logic     ,
+        user: axi_user_t,
+    }
+
+    struct axi_in_b_chan_t {
+        id  : axi_in_id_t         ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_user_t          ,
+    }
+
+    struct axi_in_ar_chan_t {
+        id    : axi_in_id_t           ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : axi_user_t            ,
+    }
+
+    struct axi_in_r_chan_t {
+        id  : axi_in_id_t         ,
+        data: axi_data_t          ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: axi_user_t          ,
+    }
+
+    struct axi_in_req_t {
+        aw      : axi_in_aw_chan_t,
+        aw_valid: logic           ,
+        w       : axi_in_w_chan_t ,
+        w_valid : logic           ,
+        b_ready : logic           ,
+        ar      : axi_in_ar_chan_t,
+        ar_valid: logic           ,
+        r_ready : logic           ,
+    }
+
+    struct axi_in_rsp_t {
+        aw_ready: logic          ,
+        ar_ready: logic          ,
+        w_ready : logic          ,
+        b_valid : logic          ,
+        b       : axi_in_b_chan_t,
+        r_valid : logic          ,
+        r       : axi_in_r_chan_t,
+    }
+
+    struct axi_out_aw_chan_t {
+        id    : axi_out_id_t          ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_user_t            ,
+    }
+
+    struct axi_out_w_chan_t {
+        data: axi_data_t,
+        strb: axi_strb_t,
+        last: logic     ,
+        user: axi_user_t,
+    }
+
+    struct axi_out_b_chan_t {
+        id  : axi_out_id_t        ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_user_t          ,
+    }
+
+    struct axi_out_ar_chan_t {
+        id    : axi_out_id_t          ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : axi_user_t            ,
+    }
+
+    struct axi_out_r_chan_t {
+        id  : axi_out_id_t        ,
+        data: axi_data_t          ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: axi_user_t          ,
+    }
+
+    struct axi_out_req_t {
+        aw      : axi_out_aw_chan_t,
+        aw_valid: logic            ,
+        w       : axi_out_w_chan_t ,
+        w_valid : logic            ,
+        b_ready : logic            ,
+        ar      : axi_out_ar_chan_t,
+        ar_valid: logic            ,
+        r_ready : logic            ,
+    }
+
+    struct axi_out_rsp_t {
+        aw_ready: logic           ,
+        ar_ready: logic           ,
+        w_ready : logic           ,
+        b_valid : logic           ,
+        b       : axi_out_b_chan_t,
+        r_valid : logic           ,
+        r       : axi_out_r_chan_t,
+    }
+
+    struct floo_axi_aw_flit_t {
+        hdr    : hdr_t                                                                           ,
+        payload: axi_in_aw_chan_t                                                                ,
+        rsvd   : logic           <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiAw)>,
+    }
+
+    struct floo_axi_w_flit_t {
+        hdr    : hdr_t                                                                         ,
+        payload: axi_in_w_chan_t                                                               ,
+        rsvd   : logic          <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiW)>,
+    }
+
+    struct floo_axi_ar_flit_t {
+        hdr    : hdr_t                                                                           ,
+        payload: axi_in_ar_chan_t                                                                ,
+        rsvd   : logic           <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiAr)>,
+    }
+
+    type floo_req_payload_t = logic<floo_pkg::get_max_axi_payload_bits(AxiCfg, floo_pkg::floo_chan_e::FlooReq)>;
+
+    struct floo_req_generic_flit_t {
+        hdr    : hdr_t             ,
+        payload: floo_req_payload_t,
+    }
+
+    struct floo_axi_b_flit_t {
+        hdr    : hdr_t                                                                         ,
+        payload: axi_in_b_chan_t                                                               ,
+        rsvd   : logic          <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiB)>,
+    }
+
+    struct floo_axi_r_flit_t {
+        hdr    : hdr_t                                                                         ,
+        payload: axi_in_r_chan_t                                                               ,
+        rsvd   : logic          <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiR)>,
+    }
+
+    type floo_rsp_payload_t = logic<floo_pkg::get_max_axi_payload_bits(AxiCfg, floo_pkg::floo_chan_e::FlooRsp)>;
+
+    struct floo_rsp_generic_flit_t {
+        hdr    : hdr_t             ,
+        payload: floo_rsp_payload_t,
+    }
+
+    union floo_req_chan_t {
+        axi_aw : floo_axi_aw_flit_t     ,
+        axi_w  : floo_axi_w_flit_t      ,
+        axi_ar : floo_axi_ar_flit_t     ,
+        generic: floo_req_generic_flit_t,
+    }
+
+    union floo_rsp_chan_t {
+        axi_b  : floo_axi_b_flit_t      ,
+        axi_r  : floo_axi_r_flit_t      ,
+        generic: floo_rsp_generic_flit_t,
+    }
+
+    struct floo_req_t {
+        valid: logic          ,
+        ready: logic          ,
+        req  : floo_req_chan_t,
+    }
+
+    struct floo_rsp_t {
+        valid: logic          ,
+        ready: logic          ,
+        rsp  : floo_rsp_chan_t,
+    }
+
+}
+
+package floo_synth_nw_pkg {
+    import floo_synth_params_pkg::*;
+
+    const AxiCfgN   : floo_pkg::axi_cfg_t = floo_pkg::axi_cfg_t'{
+        AddrWidth : 48,
+        DataWidth : 64,
+        UserWidth : 5 ,
+        InIdWidth : 4 ,
+        OutIdWidth: 2
+    };
+
+    const AxiCfgW   : floo_pkg::axi_cfg_t = floo_pkg::axi_cfg_t'{
+        AddrWidth : 48 ,
+        DataWidth : 512,
+        UserWidth : 1  ,
+        InIdWidth : 3  ,
+        OutIdWidth: 1
+    };
+
+    struct hdr_t {
+        rob_req        : logic            ,
+        rob_idx        : logic            ,
+        dst_id         : id_t             ,
+        collective_mask: logic            ,
+        src_id         : id_t             ,
+        last           : logic            ,
+        atop           : logic            ,
+        axi_ch         : floo_pkg::nw_ch_e,
+        collective_op  : logic            ,
+    }
+
+    type axi_narrow_addr_t   = logic<AxiCfgN.AddrWidth>                                  ;
+    type axi_narrow_in_id_t  = logic<common_cells::cc_pkg::iomsb(AxiCfgN.InIdWidth) + 1> ;
+    type axi_narrow_out_id_t = logic<common_cells::cc_pkg::iomsb(AxiCfgN.OutIdWidth) + 1>;
+    type axi_narrow_user_t   = logic<common_cells::cc_pkg::iomsb(AxiCfgN.UserWidth) + 1> ;
+    type axi_narrow_data_t   = logic<AxiCfgN.DataWidth>                                  ;
+    type axi_narrow_strb_t   = logic<AxiCfgN.DataWidth / 8>                              ;
+
+    struct axi_narrow_in_aw_chan_t {
+        id    : axi_narrow_in_id_t    ,
+        addr  : axi_narrow_addr_t     ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_narrow_user_t     ,
+    }
+
+    struct axi_narrow_in_w_chan_t {
+        data: axi_narrow_data_t,
+        strb: axi_narrow_strb_t,
+        last: logic            ,
+        user: axi_narrow_user_t,
+    }
+
+    struct axi_narrow_in_b_chan_t {
+        id  : axi_narrow_in_id_t  ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_narrow_user_t   ,
+    }
+
+    struct axi_narrow_in_ar_chan_t {
+        id    : axi_narrow_in_id_t    ,
+        addr  : axi_narrow_addr_t     ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : axi_narrow_user_t     ,
+    }
+
+    struct axi_narrow_in_r_chan_t {
+        id  : axi_narrow_in_id_t  ,
+        data: axi_narrow_data_t   ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: axi_narrow_user_t   ,
+    }
+
+    struct axi_narrow_in_req_t {
+        aw      : axi_narrow_in_aw_chan_t,
+        aw_valid: logic                  ,
+        w       : axi_narrow_in_w_chan_t ,
+        w_valid : logic                  ,
+        b_ready : logic                  ,
+        ar      : axi_narrow_in_ar_chan_t,
+        ar_valid: logic                  ,
+        r_ready : logic                  ,
+    }
+
+    struct axi_narrow_in_rsp_t {
+        aw_ready: logic                 ,
+        ar_ready: logic                 ,
+        w_ready : logic                 ,
+        b_valid : logic                 ,
+        b       : axi_narrow_in_b_chan_t,
+        r_valid : logic                 ,
+        r       : axi_narrow_in_r_chan_t,
+    }
+
+    struct axi_narrow_out_aw_chan_t {
+        id    : axi_narrow_out_id_t   ,
+        addr  : axi_narrow_addr_t     ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_narrow_user_t     ,
+    }
+
+    struct axi_narrow_out_w_chan_t {
+        data: axi_narrow_data_t,
+        strb: axi_narrow_strb_t,
+        last: logic            ,
+        user: axi_narrow_user_t,
+    }
+
+    struct axi_narrow_out_b_chan_t {
+        id  : axi_narrow_out_id_t ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_narrow_user_t   ,
+    }
+
+    struct axi_narrow_out_ar_chan_t {
+        id    : axi_narrow_out_id_t   ,
+        addr  : axi_narrow_addr_t     ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : axi_narrow_user_t     ,
+    }
+
+    struct axi_narrow_out_r_chan_t {
+        id  : axi_narrow_out_id_t ,
+        data: axi_narrow_data_t   ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: axi_narrow_user_t   ,
+    }
+
+    struct axi_narrow_out_req_t {
+        aw      : axi_narrow_out_aw_chan_t,
+        aw_valid: logic                   ,
+        w       : axi_narrow_out_w_chan_t ,
+        w_valid : logic                   ,
+        b_ready : logic                   ,
+        ar      : axi_narrow_out_ar_chan_t,
+        ar_valid: logic                   ,
+        r_ready : logic                   ,
+    }
+
+    struct axi_narrow_out_rsp_t {
+        aw_ready: logic                  ,
+        ar_ready: logic                  ,
+        w_ready : logic                  ,
+        b_valid : logic                  ,
+        b       : axi_narrow_out_b_chan_t,
+        r_valid : logic                  ,
+        r       : axi_narrow_out_r_chan_t,
+    }
+
+    type axi_wide_addr_t   = logic<AxiCfgW.AddrWidth>                                  ;
+    type axi_wide_in_id_t  = logic<common_cells::cc_pkg::iomsb(AxiCfgW.InIdWidth) + 1> ;
+    type axi_wide_out_id_t = logic<common_cells::cc_pkg::iomsb(AxiCfgW.OutIdWidth) + 1>;
+    type axi_wide_user_t   = logic<common_cells::cc_pkg::iomsb(AxiCfgW.UserWidth) + 1> ;
+    type axi_wide_data_t   = logic<AxiCfgW.DataWidth>                                  ;
+    type axi_wide_strb_t   = logic<AxiCfgW.DataWidth / 8>                              ;
+
+    struct axi_wide_in_aw_chan_t {
+        id    : axi_wide_in_id_t      ,
+        addr  : axi_wide_addr_t       ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_wide_user_t       ,
+    }
+
+    struct axi_wide_in_w_chan_t {
+        data: axi_wide_data_t,
+        strb: axi_wide_strb_t,
+        last: logic          ,
+        user: axi_wide_user_t,
+    }
+
+    struct axi_wide_in_b_chan_t {
+        id  : axi_wide_in_id_t    ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_wide_user_t     ,
+    }
+
+    struct axi_wide_in_ar_chan_t {
+        id    : axi_wide_in_id_t      ,
+        addr  : axi_wide_addr_t       ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : axi_wide_user_t       ,
+    }
+
+    struct axi_wide_in_r_chan_t {
+        id  : axi_wide_in_id_t    ,
+        data: axi_wide_data_t     ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: axi_wide_user_t     ,
+    }
+
+    struct axi_wide_in_req_t {
+        aw      : axi_wide_in_aw_chan_t,
+        aw_valid: logic                ,
+        w       : axi_wide_in_w_chan_t ,
+        w_valid : logic                ,
+        b_ready : logic                ,
+        ar      : axi_wide_in_ar_chan_t,
+        ar_valid: logic                ,
+        r_ready : logic                ,
+    }
+
+    struct axi_wide_in_rsp_t {
+        aw_ready: logic               ,
+        ar_ready: logic               ,
+        w_ready : logic               ,
+        b_valid : logic               ,
+        b       : axi_wide_in_b_chan_t,
+        r_valid : logic               ,
+        r       : axi_wide_in_r_chan_t,
+    }
+
+    struct axi_wide_out_aw_chan_t {
+        id    : axi_wide_out_id_t     ,
+        addr  : axi_wide_addr_t       ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_wide_user_t       ,
+    }
+
+    struct axi_wide_out_w_chan_t {
+        data: axi_wide_data_t,
+        strb: axi_wide_strb_t,
+        last: logic          ,
+        user: axi_wide_user_t,
+    }
+
+    struct axi_wide_out_b_chan_t {
+        id  : axi_wide_out_id_t   ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_wide_user_t     ,
+    }
+
+    struct axi_wide_out_ar_chan_t {
+        id    : axi_wide_out_id_t     ,
+        addr  : axi_wide_addr_t       ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : axi_wide_user_t       ,
+    }
+
+    struct axi_wide_out_r_chan_t {
+        id  : axi_wide_out_id_t   ,
+        data: axi_wide_data_t     ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: axi_wide_user_t     ,
+    }
+
+    struct axi_wide_out_req_t {
+        aw      : axi_wide_out_aw_chan_t,
+        aw_valid: logic                 ,
+        w       : axi_wide_out_w_chan_t ,
+        w_valid : logic                 ,
+        b_ready : logic                 ,
+        ar      : axi_wide_out_ar_chan_t,
+        ar_valid: logic                 ,
+        r_ready : logic                 ,
+    }
+
+    struct axi_wide_out_rsp_t {
+        aw_ready: logic                ,
+        ar_ready: logic                ,
+        w_ready : logic                ,
+        b_valid : logic                ,
+        b       : axi_wide_out_b_chan_t,
+        r_valid : logic                ,
+        r       : axi_wide_out_r_chan_t,
+    }
+
+    struct r#__axi_narrow_aw_chan_t {
+        id    : logic                 <AxiCfgN.InIdWidth>,
+        addr  : logic                 <AxiCfgN.AddrWidth>,
+        len   : axi::axi_pkg::len_t                      ,
+        size  : axi::axi_pkg::size_t                     ,
+        burst : axi::axi_pkg::burst_t                    ,
+        lock  : logic                                    ,
+        cache : axi::axi_pkg::cache_t                    ,
+        prot  : axi::axi_pkg::prot_t                     ,
+        qos   : axi::axi_pkg::qos_t                      ,
+        region: axi::axi_pkg::region_t                   ,
+        atop  : axi::axi_pkg::atop_t                     ,
+        user  : logic                 <AxiCfgN.UserWidth>,
+    }
+
+    struct r#__axi_narrow_w_chan_t {
+        data: logic<AxiCfgN.DataWidth>    ,
+        strb: logic<AxiCfgN.DataWidth / 8>,
+        last: logic                       ,
+        user: logic<AxiCfgN.UserWidth>    ,
+    }
+
+    struct r#__axi_narrow_b_chan_t {
+        id  : logic               <AxiCfgN.InIdWidth>,
+        resp: axi::axi_pkg::resp_t                   ,
+        user: logic               <AxiCfgN.UserWidth>,
+    }
+
+    struct r#__axi_narrow_ar_chan_t {
+        id    : logic                 <AxiCfgN.InIdWidth>,
+        addr  : logic                 <AxiCfgN.AddrWidth>,
+        len   : axi::axi_pkg::len_t                      ,
+        size  : axi::axi_pkg::size_t                     ,
+        burst : axi::axi_pkg::burst_t                    ,
+        lock  : logic                                    ,
+        cache : axi::axi_pkg::cache_t                    ,
+        prot  : axi::axi_pkg::prot_t                     ,
+        qos   : axi::axi_pkg::qos_t                      ,
+        region: axi::axi_pkg::region_t                   ,
+        user  : logic                 <AxiCfgN.UserWidth>,
+    }
+
+    struct r#__axi_narrow_r_chan_t {
+        id  : logic               <AxiCfgN.InIdWidth>,
+        data: logic               <AxiCfgN.DataWidth>,
+        resp: axi::axi_pkg::resp_t                   ,
+        last: logic                                  ,
+        user: logic               <AxiCfgN.UserWidth>,
+    }
+
+    struct r#__axi_narrow_req_t {
+        aw      : r#__axi_narrow_aw_chan_t,
+        aw_valid: logic                   ,
+        w       : r#__axi_narrow_w_chan_t ,
+        w_valid : logic                   ,
+        b_ready : logic                   ,
+        ar      : r#__axi_narrow_ar_chan_t,
+        ar_valid: logic                   ,
+        r_ready : logic                   ,
+    }
+
+    struct r#__axi_narrow_resp_t {
+        aw_ready: logic                  ,
+        ar_ready: logic                  ,
+        w_ready : logic                  ,
+        b_valid : logic                  ,
+        b       : r#__axi_narrow_b_chan_t,
+        r_valid : logic                  ,
+        r       : r#__axi_narrow_r_chan_t,
+    }
+
+    struct r#__axi_wide_aw_chan_t {
+        id    : logic                 <AxiCfgW.InIdWidth>,
+        addr  : logic                 <AxiCfgW.AddrWidth>,
+        len   : axi::axi_pkg::len_t                      ,
+        size  : axi::axi_pkg::size_t                     ,
+        burst : axi::axi_pkg::burst_t                    ,
+        lock  : logic                                    ,
+        cache : axi::axi_pkg::cache_t                    ,
+        prot  : axi::axi_pkg::prot_t                     ,
+        qos   : axi::axi_pkg::qos_t                      ,
+        region: axi::axi_pkg::region_t                   ,
+        atop  : axi::axi_pkg::atop_t                     ,
+        user  : logic                 <AxiCfgW.UserWidth>,
+    }
+
+    struct r#__axi_wide_w_chan_t {
+        data: logic<AxiCfgW.DataWidth>    ,
+        strb: logic<AxiCfgW.DataWidth / 8>,
+        last: logic                       ,
+        user: logic<AxiCfgW.UserWidth>    ,
+    }
+
+    struct r#__axi_wide_b_chan_t {
+        id  : logic               <AxiCfgW.InIdWidth>,
+        resp: axi::axi_pkg::resp_t                   ,
+        user: logic               <AxiCfgW.UserWidth>,
+    }
+
+    struct r#__axi_wide_ar_chan_t {
+        id    : logic                 <AxiCfgW.InIdWidth>,
+        addr  : logic                 <AxiCfgW.AddrWidth>,
+        len   : axi::axi_pkg::len_t                      ,
+        size  : axi::axi_pkg::size_t                     ,
+        burst : axi::axi_pkg::burst_t                    ,
+        lock  : logic                                    ,
+        cache : axi::axi_pkg::cache_t                    ,
+        prot  : axi::axi_pkg::prot_t                     ,
+        qos   : axi::axi_pkg::qos_t                      ,
+        region: axi::axi_pkg::region_t                   ,
+        user  : logic                 <AxiCfgW.UserWidth>,
+    }
+
+    struct r#__axi_wide_r_chan_t {
+        id  : logic               <AxiCfgW.InIdWidth>,
+        data: logic               <AxiCfgW.DataWidth>,
+        resp: axi::axi_pkg::resp_t                   ,
+        last: logic                                  ,
+        user: logic               <AxiCfgW.UserWidth>,
+    }
+
+    struct r#__axi_wide_req_t {
+        aw      : r#__axi_wide_aw_chan_t,
+        aw_valid: logic                 ,
+        w       : r#__axi_wide_w_chan_t ,
+        w_valid : logic                 ,
+        b_ready : logic                 ,
+        ar      : r#__axi_wide_ar_chan_t,
+        ar_valid: logic                 ,
+        r_ready : logic                 ,
+    }
+
+    struct r#__axi_wide_resp_t {
+        aw_ready: logic                ,
+        ar_ready: logic                ,
+        w_ready : logic                ,
+        b_valid : logic                ,
+        b       : r#__axi_wide_b_chan_t,
+        r_valid : logic                ,
+        r       : r#__axi_wide_r_chan_t,
+    }
+
+    struct floo_axi_narrow_aw_flit_t {
+        hdr    : hdr_t                                                                                             ,
+        payload: axi_narrow_in_aw_chan_t                                                                           ,
+        rsvd   : logic                  <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowAw)>,
+    }
+
+    struct floo_axi_narrow_w_flit_t {
+        hdr    : hdr_t                                                                                           ,
+        payload: axi_narrow_in_w_chan_t                                                                          ,
+        rsvd   : logic                 <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowW)>,
+    }
+
+    struct floo_axi_narrow_ar_flit_t {
+        hdr    : hdr_t                                                                                             ,
+        payload: axi_narrow_in_ar_chan_t                                                                           ,
+        rsvd   : logic                  <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowAr)>,
+    }
+
+    struct floo_axi_wide_ar_flit_t {
+        hdr    : hdr_t                                                                                         ,
+        payload: axi_wide_in_ar_chan_t                                                                         ,
+        rsvd   : logic                <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideAr)>,
+    }
+
+    type floo_req_payload_t = logic<floo_pkg::get_max_nw_payload_bits(
+        AxiCfgN,
+        AxiCfgW,
+        floo_pkg::floo_chan_e::FlooReq,
+    )>;
+
+    struct floo_req_generic_flit_t {
+        hdr    : hdr_t             ,
+        payload: floo_req_payload_t,
+    }
+
+    struct floo_axi_narrow_b_flit_t {
+        hdr    : hdr_t                                                                                           ,
+        payload: axi_narrow_in_b_chan_t                                                                          ,
+        rsvd   : logic                 <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowB)>,
+    }
+
+    struct floo_axi_narrow_r_flit_t {
+        hdr    : hdr_t                                                                                           ,
+        payload: axi_narrow_in_r_chan_t                                                                          ,
+        rsvd   : logic                 <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowR)>,
+    }
+
+    struct floo_axi_wide_b_flit_t {
+        hdr    : hdr_t                                                                                       ,
+        payload: axi_wide_in_b_chan_t                                                                        ,
+        rsvd   : logic               <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideB)>,
+    }
+
+    type floo_rsp_payload_t = logic<floo_pkg::get_max_nw_payload_bits(
+        AxiCfgN,
+        AxiCfgW,
+        floo_pkg::floo_chan_e::FlooRsp,
+    )>;
+
+    struct floo_rsp_generic_flit_t {
+        hdr    : hdr_t             ,
+        payload: floo_rsp_payload_t,
+    }
+
+    struct floo_axi_wide_aw_flit_t {
+        hdr    : hdr_t                                                                                         ,
+        payload: axi_wide_in_aw_chan_t                                                                         ,
+        rsvd   : logic                <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideAw)>,
+    }
+
+    struct floo_axi_wide_w_flit_t {
+        hdr    : hdr_t                                                                                       ,
+        payload: axi_wide_in_w_chan_t                                                                        ,
+        rsvd   : logic               <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideW)>,
+    }
+
+    struct floo_axi_wide_r_flit_t {
+        hdr    : hdr_t                                                                                       ,
+        payload: axi_wide_in_r_chan_t                                                                        ,
+        rsvd   : logic               <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideR)>,
+    }
+
+    type floo_wide_payload_t = logic<floo_pkg::get_max_nw_payload_bits(
+        AxiCfgN,
+        AxiCfgW,
+        floo_pkg::floo_chan_e::FlooWide,
+    )>;
+
+    struct floo_wide_generic_flit_t {
+        hdr    : hdr_t              ,
+        payload: floo_wide_payload_t,
+    }
+
+    union floo_req_chan_t {
+        narrow_aw: floo_axi_narrow_aw_flit_t,
+        narrow_w : floo_axi_narrow_w_flit_t ,
+        narrow_ar: floo_axi_narrow_ar_flit_t,
+        wide_ar  : floo_axi_wide_ar_flit_t  ,
+        generic  : floo_req_generic_flit_t  ,
+    }
+
+    union floo_rsp_chan_t {
+        narrow_b: floo_axi_narrow_b_flit_t,
+        narrow_r: floo_axi_narrow_r_flit_t,
+        wide_b  : floo_axi_wide_b_flit_t  ,
+        generic : floo_rsp_generic_flit_t ,
+    }
+
+    union floo_wide_chan_t {
+        wide_aw: floo_axi_wide_aw_flit_t ,
+        wide_w : floo_axi_wide_w_flit_t  ,
+        wide_r : floo_axi_wide_r_flit_t  ,
+        generic: floo_wide_generic_flit_t,
+    }
+
+    const WideRwDecouple: floo_pkg::wide_rw_decouple_e = floo_pkg::wide_rw_decouple_e::Phys;
+    const VcImpl        : floo_pkg::vc_impl_e          = floo_pkg::vc_impl_e::VcNaive;
+
+    const NumVirtualChannels : u32 = if (WideRwDecouple == floo_pkg::wide_rw_decouple_e::None) ? 1 : 2;
+    const NumWidePhysChannels: u32 = if (WideRwDecouple == floo_pkg::wide_rw_decouple_e::Phys) ? 2 : 1;
+
+    struct floo_req_t {
+        valid : logic          <1>,
+        ready : logic          <1>,
+        credit: logic          <1>,
+        req   : floo_req_chan_t<1>,
+    }
+
+    struct floo_rsp_t {
+        valid : logic          <1>,
+        ready : logic          <1>,
+        credit: logic          <1>,
+        rsp   : floo_rsp_chan_t<1>,
+    }
+
+    struct floo_wide_t {
+        valid : logic           <NumVirtualChannels> ,
+        ready : logic           <NumVirtualChannels> ,
+        credit: logic           <NumVirtualChannels> ,
+        wide  : floo_wide_chan_t<NumWidePhysChannels>,
+    }
+
+    type floo_wide_red_data_t   = logic<AxiCfgW.DataWidth>;
+    type floo_narrow_red_data_t = logic<AxiCfgN.DataWidth>;
+
+    struct red_wide_req_chan_t {
+        op      : collect_op_t        ,
+        operand1: floo_wide_red_data_t,
+        operand2: floo_wide_red_data_t,
+    }
+
+    struct red_wide_rsp_chan_t {
+        result: floo_wide_red_data_t,
+    }
+
+    struct red_wide_req_t {
+        valid: logic              ,
+        ready: logic              ,
+        req  : red_wide_req_chan_t,
+    }
+
+    struct red_wide_rsp_t {
+        valid: logic              ,
+        ready: logic              ,
+        rsp  : red_wide_rsp_chan_t,
+    }
+
+    struct red_narrow_req_chan_t {
+        op      : collect_op_t          ,
+        operand1: floo_narrow_red_data_t,
+        operand2: floo_narrow_red_data_t,
+    }
+
+    struct red_narrow_rsp_chan_t {
+        result: floo_narrow_red_data_t,
+    }
+
+    struct red_narrow_req_t {
+        valid: logic                ,
+        ready: logic                ,
+        req  : red_narrow_req_chan_t,
+    }
+
+    struct red_narrow_rsp_t {
+        valid: logic                ,
+        ready: logic                ,
+        rsp  : red_narrow_rsp_chan_t,
+    }
+
+}
+
+package endpoint_axi_pkg {
+    const AtomicIdWidth   : u32 = 5;
+    const AddrWidth       : u32 = 48;
+    const NarrowDataWidth : u32 = 64;
+    const WideDataWidth   : u32 = 512;
+    const NarrowIdWidthIn : u32 = 2;
+    const NrNarrowMasters : u32 = 3;
+    const NarrowIdWidthOut: u32 = $clog2(NrNarrowMasters) + NarrowIdWidthIn;
+    const NrWideMasters   : u32 = 1 + 1 + 1;
+    const WideIdWidthIn   : u32 = 1;
+    const WideIdWidthOut  : u32 = $clog2(NrWideMasters) + WideIdWidthIn;
+
+    type addr_t          = logic<AddrWidth>          ;
+    type data_t          = logic<NarrowDataWidth>    ;
+    type strb_t          = logic<NarrowDataWidth / 8>;
+    type data_dma_t      = logic<WideDataWidth>      ;
+    type strb_dma_t      = logic<WideDataWidth / 8>  ;
+    type narrow_in_id_t  = logic<NarrowIdWidthIn>    ;
+    type narrow_out_id_t = logic<NarrowIdWidthOut>   ;
+    type wide_in_id_t    = logic<WideIdWidthIn>      ;
+    type wide_out_id_t   = logic<WideIdWidthOut>     ;
+
+    const CollectiveWidth: u32 = 4;
+
+    struct user_narrow_t {
+        collective_mask: addr_t                 ,
+        collective_op  : logic <CollectiveWidth>,
+        atomic_id      : logic <AtomicIdWidth>  ,
+    }
+
+    struct user_dma_t {
+        collective_mask: addr_t                 ,
+        collective_op  : logic <CollectiveWidth>,
+    }
+
+    const NarrowUserWidth: u32 = $bits(user_narrow_t);
+    const WideUserWidth  : u32 = $bits(user_dma_t);
+
+    struct narrow_in_aw_chan_t {
+        id    : narrow_in_id_t        ,
+        addr  : addr_t                ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : user_narrow_t         ,
+    }
+
+    struct narrow_in_w_chan_t {
+        data: data_t       ,
+        strb: strb_t       ,
+        last: logic        ,
+        user: user_narrow_t,
+    }
+
+    struct narrow_in_b_chan_t {
+        id  : narrow_in_id_t      ,
+        resp: axi::axi_pkg::resp_t,
+        user: user_narrow_t       ,
+    }
+
+    struct narrow_in_ar_chan_t {
+        id    : narrow_in_id_t        ,
+        addr  : addr_t                ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : user_narrow_t         ,
+    }
+
+    struct narrow_in_r_chan_t {
+        id  : narrow_in_id_t      ,
+        data: data_t              ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: user_narrow_t       ,
+    }
+
+    struct narrow_in_req_t {
+        aw      : narrow_in_aw_chan_t,
+        aw_valid: logic              ,
+        w       : narrow_in_w_chan_t ,
+        w_valid : logic              ,
+        b_ready : logic              ,
+        ar      : narrow_in_ar_chan_t,
+        ar_valid: logic              ,
+        r_ready : logic              ,
+    }
+
+    struct narrow_in_resp_t {
+        aw_ready: logic             ,
+        ar_ready: logic             ,
+        w_ready : logic             ,
+        b_valid : logic             ,
+        b       : narrow_in_b_chan_t,
+        r_valid : logic             ,
+        r       : narrow_in_r_chan_t,
+    }
+
+    struct narrow_out_aw_chan_t {
+        id    : narrow_out_id_t       ,
+        addr  : addr_t                ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : user_narrow_t         ,
+    }
+
+    struct narrow_out_w_chan_t {
+        data: data_t       ,
+        strb: strb_t       ,
+        last: logic        ,
+        user: user_narrow_t,
+    }
+
+    struct narrow_out_b_chan_t {
+        id  : narrow_out_id_t     ,
+        resp: axi::axi_pkg::resp_t,
+        user: user_narrow_t       ,
+    }
+
+    struct narrow_out_ar_chan_t {
+        id    : narrow_out_id_t       ,
+        addr  : addr_t                ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : user_narrow_t         ,
+    }
+
+    struct narrow_out_r_chan_t {
+        id  : narrow_out_id_t     ,
+        data: data_t              ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: user_narrow_t       ,
+    }
+
+    struct narrow_out_req_t {
+        aw      : narrow_out_aw_chan_t,
+        aw_valid: logic               ,
+        w       : narrow_out_w_chan_t ,
+        w_valid : logic               ,
+        b_ready : logic               ,
+        ar      : narrow_out_ar_chan_t,
+        ar_valid: logic               ,
+        r_ready : logic               ,
+    }
+
+    struct narrow_out_resp_t {
+        aw_ready: logic              ,
+        ar_ready: logic              ,
+        w_ready : logic              ,
+        b_valid : logic              ,
+        b       : narrow_out_b_chan_t,
+        r_valid : logic              ,
+        r       : narrow_out_r_chan_t,
+    }
+
+    struct wide_in_aw_chan_t {
+        id    : wide_in_id_t          ,
+        addr  : addr_t                ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : user_dma_t            ,
+    }
+
+    struct wide_in_w_chan_t {
+        data: data_dma_t,
+        strb: strb_dma_t,
+        last: logic     ,
+        user: user_dma_t,
+    }
+
+    struct wide_in_b_chan_t {
+        id  : wide_in_id_t        ,
+        resp: axi::axi_pkg::resp_t,
+        user: user_dma_t          ,
+    }
+
+    struct wide_in_ar_chan_t {
+        id    : wide_in_id_t          ,
+        addr  : addr_t                ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : user_dma_t            ,
+    }
+
+    struct wide_in_r_chan_t {
+        id  : wide_in_id_t        ,
+        data: data_dma_t          ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: user_dma_t          ,
+    }
+
+    struct wide_in_req_t {
+        aw      : wide_in_aw_chan_t,
+        aw_valid: logic            ,
+        w       : wide_in_w_chan_t ,
+        w_valid : logic            ,
+        b_ready : logic            ,
+        ar      : wide_in_ar_chan_t,
+        ar_valid: logic            ,
+        r_ready : logic            ,
+    }
+
+    struct wide_in_resp_t {
+        aw_ready: logic           ,
+        ar_ready: logic           ,
+        w_ready : logic           ,
+        b_valid : logic           ,
+        b       : wide_in_b_chan_t,
+        r_valid : logic           ,
+        r       : wide_in_r_chan_t,
+    }
+
+    struct wide_out_aw_chan_t {
+        id    : wide_out_id_t         ,
+        addr  : addr_t                ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : user_dma_t            ,
+    }
+
+    struct wide_out_w_chan_t {
+        data: data_dma_t,
+        strb: strb_dma_t,
+        last: logic     ,
+        user: user_dma_t,
+    }
+
+    struct wide_out_b_chan_t {
+        id  : wide_out_id_t       ,
+        resp: axi::axi_pkg::resp_t,
+        user: user_dma_t          ,
+    }
+
+    struct wide_out_ar_chan_t {
+        id    : wide_out_id_t         ,
+        addr  : addr_t                ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : user_dma_t            ,
+    }
+
+    struct wide_out_r_chan_t {
+        id  : wide_out_id_t       ,
+        data: data_dma_t          ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: user_dma_t          ,
+    }
+
+    struct wide_out_req_t {
+        aw      : wide_out_aw_chan_t,
+        aw_valid: logic             ,
+        w       : wide_out_w_chan_t ,
+        w_valid : logic             ,
+        b_ready : logic             ,
+        ar      : wide_out_ar_chan_t,
+        ar_valid: logic             ,
+        r_ready : logic             ,
+    }
+
+    struct wide_out_resp_t {
+        aw_ready: logic            ,
+        ar_ready: logic            ,
+        w_ready : logic            ,
+        b_valid : logic            ,
+        b       : wide_out_b_chan_t,
+        r_valid : logic            ,
+        r       : wide_out_r_chan_t,
+    }
+
+}
+
+package floo_synth_collective_pkg {
+    import floo_pkg::*;
+    import floo_synth_params_pkg::*;
+    import floo_synth_nw_pkg::*;
+    import endpoint_axi_pkg::*;
+
+    type rob_idx_t = logic<1>;
+
+    const NarrowReductionCfg: reduction_cfg_t = reduction_cfg_t'{RdPipelineDepth: 1, CutOffloadIntf: 1'b1};
+
+    const WideReductionCfg: reduction_cfg_t = reduction_cfg_t'{RdPipelineDepth: 5, CutOffloadIntf: 1'b1};
+
+    const CollectiveOpCfg     : floo_pkg::collect_op_fe_cfg_t = floo_pkg::collect_op_fe_cfg_t'{
+        EnNarrowMulticast   : 1'b1,
+        EnWideMulticast     : 1'b1,
+        EnLsbAnd            : 1'b1,
+        EnNarrowSeqReduction: 1'b1,
+        EnWideSeqReduction  : 1'b1
+    };
+
+    const MulticastOpCfg      : floo_pkg::collect_op_fe_cfg_t = floo_pkg::collect_op_fe_cfg_t'{
+        EnNarrowMulticast   : 1'b1,
+        EnWideMulticast     : 1'b1,
+        EnLsbAnd            : 1'b0,
+        EnNarrowSeqReduction: 1'b0,
+        EnWideSeqReduction  : 1'b0
+    };
+
+    const ParallelOpCfg       : floo_pkg::collect_op_fe_cfg_t = floo_pkg::collect_op_fe_cfg_t'{
+        EnNarrowMulticast   : 1'b1,
+        EnWideMulticast     : 1'b1,
+        EnLsbAnd            : 1'b1,
+        EnNarrowSeqReduction: 1'b0,
+        EnWideSeqReduction  : 1'b0
+    };
+
+    const NarrSequentialOpCfg : floo_pkg::collect_op_fe_cfg_t = floo_pkg::collect_op_fe_cfg_t'{
+        EnNarrowMulticast   : 1'b1,
+        EnWideMulticast     : 1'b1,
+        EnLsbAnd            : 1'b1,
+        EnNarrowSeqReduction: 1'b1,
+        EnWideSeqReduction  : 1'b0
+    };
+
+    const WideSequentialOpCfg : floo_pkg::collect_op_fe_cfg_t = floo_pkg::collect_op_fe_cfg_t'{
+        EnNarrowMulticast   : 1'b1,
+        EnWideMulticast     : 1'b1,
+        EnLsbAnd            : 1'b1,
+        EnNarrowSeqReduction: 1'b1,
+        EnWideSeqReduction  : 1'b1
+    };
+
+    const CollectOpCfgList: floo_pkg::collect_op_fe_cfg_t [6] = '{
+        '0, CollectiveOpCfg, MulticastOpCfg, ParallelOpCfg, NarrSequentialOpCfg, WideSequentialOpCfg
+    };
+
+    enum collective_cfg_idx_e: u32 {
+        CollectNone = 0,
+        CollectAll = 1,
+        CollectMcast = 2,
+        CollectParallel = 3,
+        CollectNarrSeq = 4,
+        CollectWideSeq = 5,
+    }
+
+    type RdDataWide_t   = logic<AxiCfgW.DataWidth>;
+    type RdDataNarrow_t = logic<AxiCfgN.DataWidth>;
+
+    struct hdr_coll_t {
+        rob_req        : logic       ,
+        rob_idx        : rob_idx_t   ,
+        dst_id         : id_t        ,
+        collective_mask: id_t        ,
+        src_id         : id_t        ,
+        last           : logic       ,
+        atop           : logic       ,
+        axi_ch         : nw_ch_e     ,
+        collective_op  : collect_op_t,
+    }
+
+    struct collective_mask_sel_t {
+        offset : u32,
+        len    : u32,
+        base_id: u32,
+    }
+
+    struct collective_idx_t {
+        id    : id_t                 ,
+        mask_x: collective_mask_sel_t,
+        mask_y: collective_mask_sel_t,
+    }
+
+    struct collective_sam_rule_t {
+        idx       : collective_idx_t                   ,
+        start_addr: logic           <AxiCfgN.AddrWidth>,
+        end_addr  : logic           <AxiCfgN.AddrWidth>,
+    }
+
+    type user_mask_t = logic<AxiCfgN.AddrWidth>;
+
+    struct collective_narrow_user_t {
+        collective_mask: user_mask_t                ,
+        collective_op  : collect_op_t               ,
+        atomic         : logic       <AtomicIdWidth>,
+    }
+
+    struct collective_wide_user_t {
+        collective_mask: user_mask_t ,
+        collective_op  : collect_op_t,
+    }
+
+    const CollectRouteCfg: floo_pkg::route_cfg_t = floo_pkg::route_cfg_t'{
+        RouteAlgo      : floo_pkg::route_algo_e::XYRouting,
+        UseIdTable     : 1                                ,
+        XYAddrOffsetX  : 16                               ,
+        XYAddrOffsetY  : 20                               ,
+        CollectiveCfg  : floo_pkg::collective_cfg_t'{
+            OpCfg          : CollectOpCfgList[collective_cfg_idx_e::CollectNone],
+            NarrRedCfg     : NarrowReductionCfg                                                                    ,
+            WideRedCfg     : WideReductionCfg
+        },
+        ..default('0)
+    };
+}

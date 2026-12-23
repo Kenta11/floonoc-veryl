@@ -1,0 +1,157 @@
+// Copyright 2025 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Chen Wu <chenwu@student.ethz.ch>
+// Raphael Roth <raroth@student.ethz.ch>
+// Lorenzo Leone <lleone@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_output_arbiter.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_output_arbiter #(
+    param NumRoutes           : u32                           = 1                                    ,
+    param NumParallelRedRoutes: u32                           = 0                                    ,
+    param CollectOpCfg        : floo_pkg::collect_op_be_cfg_t = floo_pkg::CollectiveSupportDefaultCfg,
+    param RouteAlgo           : floo_pkg::route_algo_e        = floo_pkg::route_algo_e::XYRouting    ,
+    param flit_t              : type                          = floo_default_router_pkg::flit_t      ,
+    param hdr_t               : type                          = floo_default_router_pkg::hdr_t       ,
+    param id_t                : type                          = floo_default_router_pkg::id_t        ,
+    param collect_op_t        : type                          = logic                                ,
+    param AxiCfg              : floo_pkg::axi_cfg_t           = floo_default_router_pkg::AxiCfg      ,
+) (
+    clk_i  : input  clock            ,
+    rst_ni : input  reset            ,
+    xy_id_i: input  id_t             ,
+    valid_i: input  logic <NumRoutes>,
+    ready_o: output logic <NumRoutes>,
+    data_i : input  flit_t<NumRoutes>,
+    valid_o: output logic            ,
+    ready_i: input  logic            ,
+    data_o : output flit_t           ,
+) {
+    import floo_pkg::*;
+    import floo_pkg::collect_reserved_op_e::*;
+
+    function is_multicast_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return op == Multicast;
+    }
+
+    function is_parallel_reduction_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return (op == LsbAnd) || (op == CollectB) || (op == SelectAW);
+    }
+
+    function is_seq_reduction_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return (op == SeqAW) || (op >= NumReservedCollectOps);
+    }
+
+    function is_reduction_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return (op == LsbAnd) || (op == SelectAW) || is_seq_reduction_op(op);
+    }
+
+    var reduce_data_out  : flit_t           ;
+    var unicast_data_out : flit_t           ;
+    var reduce_valid_in  : logic <NumRoutes>;
+    var unicast_valid_in : logic <NumRoutes>;
+    var reduce_ready_out : logic <NumRoutes>;
+    var unicast_ready_out: logic <NumRoutes>;
+    var reduce_valid_out : logic            ;
+    var unicast_valid_out: logic            ;
+    var reduce_ready_in  : logic            ;
+    var unicast_ready_in : logic            ;
+
+    var reduce_mask: logic<NumRoutes>;
+
+    const EnParallelReduction: bit = NumParallelRedRoutes >: 1;
+
+    always_comb {
+        reduce_mask = '0;
+        if EnParallelReduction {
+            for i in 0..NumParallelRedRoutes {
+                reduce_mask[i] = (is_parallel_reduction_op(data_i[i].hdr.collective_op));
+            }
+        }
+    }
+
+    assign unicast_valid_in = valid_i & ~reduce_mask;
+
+    inst i_wormhole_arbiter: floo_wormhole_arbiter #(
+        NumRoutes: NumRoutes,
+        flit_t   : flit_t   ,
+    ) (
+        clk_i  : clk_i            ,
+        rst_ni : rst_ni           ,
+        data_i : data_i           ,
+        valid_i: unicast_valid_in ,
+        ready_o: unicast_ready_out,
+        valid_o: unicast_valid_out,
+        ready_i: unicast_ready_in ,
+        data_o : unicast_data_out ,
+    );
+
+    if EnParallelReduction :gen_parallel_reduction {
+        var parallel_red_data : flit_t<NumParallelRedRoutes>;
+        var parallel_red_valid: logic <NumParallelRedRoutes>;
+        var parallel_red_ready: logic <NumParallelRedRoutes>;
+
+        assign reduce_valid_in = valid_i & reduce_mask;
+
+        assign parallel_red_data                            = data_i[NumParallelRedRoutes - 1:0];
+        assign parallel_red_valid                           = reduce_valid_in[NumParallelRedRoutes - 1:0];
+        assign reduce_ready_out[NumParallelRedRoutes - 1:0] = parallel_red_ready;
+        if NumRoutes >: NumParallelRedRoutes :gen_paral_route_tied {
+            assign reduce_ready_out[NumRoutes - 1:NumParallelRedRoutes] = '0;
+        }
+
+        inst i_reduction_arbiter: floo_reduction_arbiter #(
+            NumRoutes   : NumParallelRedRoutes,
+            CollectOpCfg: CollectOpCfg        ,
+            flit_t      : flit_t              ,
+            hdr_t       : hdr_t               ,
+            id_t        : id_t                ,
+            RouteAlgo   : RouteAlgo           ,
+            collect_op_t: collect_op_t        ,
+            AxiCfg      : AxiCfg              ,
+        ) (
+            xy_id_i: xy_id_i           ,
+            data_i : parallel_red_data ,
+            valid_i: parallel_red_valid,
+            ready_o: parallel_red_ready,
+            valid_o: reduce_valid_out  ,
+            ready_i: reduce_ready_in   ,
+            data_o : reduce_data_out   ,
+        );
+
+        var arb_inp_ready: logic<2>;
+        assign {unicast_ready_in, reduce_ready_in} = arb_inp_ready;
+
+        inst i_stream_arbiter: common_cells::cc_stream_arbiter #(
+            NumInp : 2                                         ,
+            ArbMode: common_cells::cc_pkg::arb_mode_e::ARB_PRIO,
+            data_t : flit_t                                    ,
+        ) (
+            clk_i      : clk_i                                ,
+            rst_ni     : rst_ni                               ,
+            clr_i      : 1'b0                                 ,
+            inp_data_i : {unicast_data_out, reduce_data_out},
+            inp_valid_i: {unicast_valid_out, reduce_valid_out},
+            inp_ready_o: arb_inp_ready                        ,
+            oup_data_o : data_o                               ,
+            oup_valid_o: valid_o                              ,
+            oup_ready_i: ready_i                              ,
+        );
+
+        assign ready_o = (reduce_mask & reduce_ready_out) | (~reduce_mask & unicast_ready_out);
+    } else :gen_no_parallel_reduction {
+        assign data_o           = unicast_data_out;
+        assign valid_o          = unicast_valid_out;
+        assign unicast_ready_in = ready_i;
+        assign ready_o          = unicast_ready_out;
+    }
+}

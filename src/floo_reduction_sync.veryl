@@ -1,0 +1,49 @@
+// Copyright 2025 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Author: Chen Wu <chenwu@student.ethz.ch>
+//         Lorenzo Leone <lleone@iis.ee.ethz.ch>
+//         Raphael Roth <raroth@student.ethz.ch>
+//
+// This module is responsible for synchronizing multiple input streams.
+// IMPORTANT: This logic works only when loopback is enabled in the router,
+//            because the destination node will also be part of the collective.
+// Ported to Veryl from hw/floo_reduction_sync.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_reduction_sync #(
+    param NumRoutes: u32  = 1                              ,
+    param arb_idx_t: type = logic                          ,
+    param flit_t   : type = floo_default_router_pkg::flit_t,
+) (
+    sel_i          : input  arb_idx_t           ,
+    data_i         : input  flit_t   <NumRoutes>,
+    valid_i        : input  logic    <NumRoutes>,
+    ready_o        : output logic    <NumRoutes>,
+    valid_o        : output logic               ,
+    ready_i        : input  logic               ,
+    in_route_mask_i: input  logic    <NumRoutes>,
+) {
+    import floo_pkg::*;
+
+    var filtered_valid_in: logic<NumRoutes>;
+
+    var filtered_route_mask: logic<NumRoutes>;
+    assign filtered_route_mask = in_route_mask_i & {valid_i[sel_i] repeat NumRoutes};
+
+    for r#in in 0..NumRoutes :gen_valid {
+        assign filtered_valid_in[r#in] = valid_i[r#in] && valid_i[sel_i]
+            && (data_i[r#in].hdr.dst_id == data_i[sel_i].hdr.dst_id)
+            && (data_i[r#in].hdr.collective_mask == data_i[sel_i].hdr.collective_mask);
+    }
+
+    inst i_stream_join_dynamic: common_cells::cc_stream_join_dynamic #(
+        NumInp: NumRoutes,
+    ) (
+        inp_valid_i: filtered_valid_in  ,
+        inp_ready_o: ready_o            ,
+        sel_i      : filtered_route_mask,
+        oup_valid_o: valid_o            ,
+        oup_ready_i: ready_i            ,
+    );
+}

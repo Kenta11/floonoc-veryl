@@ -1,0 +1,68 @@
+// Copyright 2025 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Lorenzo Leone <lleone@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_id_translation.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_id_translation #(
+    param RouteCfg   : floo_pkg::route_cfg_t = floo_pkg::RouteDefaultCfg     ,
+    param id_t       : type                  = floo_default_ni_pkg::id_t     ,
+    param sam_idx_t  : type                  = floo_default_ni_pkg::sam_idx_t,
+    param addr_t     : type                  = axi::axi_default_pkg::addr_t  ,
+    param addr_rule_t: type                  = logic                         ,
+    param Sam        : addr_rule_t          <common_cells::cc_pkg::iomsb(RouteCfg.NumSamRules)
+        + 1> = '0                            ,
+    param mask_sel_t : type                  = logic                         ,
+) (
+    clk_i        : input  clock     ,
+    rst_ni       : input  reset     ,
+    valid_i      : input  logic     ,
+    addr_i       : input  addr_t    ,
+    id_o         : output id_t      ,
+    mask_addr_x_o: output mask_sel_t,
+    mask_addr_y_o: output mask_sel_t,
+) {
+    const EnCollective: bit = floo_pkg::en_collective(RouteCfg.CollectiveCfg.OpCfg);
+
+    if RouteCfg.UseIdTable :gen_addr_decoder {
+        var dec_error  : logic     ;
+        var idx_out    : sam_idx_t ;
+        var x_mask_sel : mask_sel_t;
+        var y_mask_sel : mask_sel_t;
+        var x_addr_mask: addr_t    ;
+        var y_addr_mask: addr_t    ;
+
+        inst i_addr_dst_decode: common_cells::cc_addr_decode #(
+            NoRules: RouteCfg.NumSamRules,
+            addr_t : addr_t              ,
+            rule_t : addr_rule_t         ,
+            idx_t  : sam_idx_t           ,
+        ) (
+            addr_i                     ,
+            addr_map_i      : Sam      ,
+            idx_o           : idx_out  ,
+            dec_valid_o     : _        ,
+            dec_error_o     : dec_error,
+            en_default_idx_i: 1'b0     ,
+            default_idx_i   : '0       ,
+        );
+
+        if EnCollective :gen_mcast_id_mask {
+            assign mask_addr_x_o = idx_out.mask_x;
+            assign mask_addr_y_o = idx_out.mask_y;
+            assign id_o          = idx_out.id;
+        } else :gen_no_mcast {
+            assign mask_addr_x_o = '0;
+            assign mask_addr_y_o = '0;
+            assign id_o          = idx_out;
+        }
+    } else if RouteCfg.RouteAlgo == floo_pkg::route_algo_e::XYRouting :gen_xy_offset {
+        assign id_o.port_id = '0;
+        assign id_o.x       = addr_i[RouteCfg.XYAddrOffsetX+:$bits(id_o.x)];
+        assign id_o.y       = addr_i[RouteCfg.XYAddrOffsetY+:$bits(id_o.y)];
+    } else if RouteCfg.RouteAlgo == floo_pkg::route_algo_e::IdTable :gen_id_offset {
+        assign id_o = addr_i[RouteCfg.IdAddrOffset+:$bits(id_o)];
+    } else :gen_unsupported_routing {}
+}

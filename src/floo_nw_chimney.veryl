@@ -1,0 +1,2193 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Lorenzo Leone <lleone@iis.ee.ethz.ch>
+// Chen Wu <chenwu@student.ethz.ch>
+// Ported to Veryl from hw/floo_nw_chimney.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_nw_chimney #(
+    param AxiCfgN             : floo_pkg::axi_cfg_t          = floo_default_chimney_pkg::AxiCfg  ,
+    param AxiCfgW             : floo_pkg::axi_cfg_t          = floo_default_chimney_pkg::AxiCfg  ,
+    param ChimneyCfgN         : floo_pkg::chimney_cfg_t      = floo_pkg::ChimneyDefaultCfg       ,
+    param ChimneyCfgW         : floo_pkg::chimney_cfg_t      = floo_pkg::ChimneyDefaultCfg       ,
+    param RouteCfg            : floo_pkg::route_cfg_t        = floo_pkg::RouteDefaultCfg         ,
+    param AtopSupport         : bit                          = 1'b1                              ,
+    param MaxAtomicTxns       : u32                          = 1                                 ,
+    param WideRwDecouple      : floo_pkg::wide_rw_decouple_e = floo_pkg::wide_rw_decouple_e::None,
+    param VcImpl              : floo_pkg::vc_impl_e          = floo_pkg::vc_impl_e::VcNaive      ,
+    param id_t                : type                         = floo_default_chimney_pkg::id_t    ,
+    param rob_idx_t           : type                         = logic                             ,
+    param route_t             : type                         = logic                             ,
+    param dst_t               : type                         = id_t                              ,
+    param hdr_t               : type                         = floo_default_chimney_pkg::nw_hdr_t,
+    param collect_op_t        : type                         = logic                             ,
+    param sam_rule_t          : type                         = logic                             ,
+    param Sam                 : sam_rule_t                  <common_cells::cc_pkg::iomsb(RouteCfg.NumSamRules)
+        + 1> = '0                                        ,
+    param sam_idx_t           : type                         = id_t                                      ,
+    param mask_sel_t          : type                         = floo_default_chimney_pkg::mask_sel_t      ,
+    param axi_narrow_in_req_t : type                         = axi::axi_default_pkg::req_t               ,
+    param axi_narrow_in_rsp_t : type                         = axi::axi_default_pkg::rsp_t               ,
+    param axi_narrow_out_req_t: type                         = axi::axi_default_pkg::req_t               ,
+    param axi_narrow_out_rsp_t: type                         = axi::axi_default_pkg::rsp_t               ,
+    param axi_wide_in_req_t   : type                         = axi::axi_default_pkg::req_t               ,
+    param axi_wide_in_rsp_t   : type                         = axi::axi_default_pkg::rsp_t               ,
+    param axi_wide_out_req_t  : type                         = axi::axi_default_pkg::req_t               ,
+    param axi_wide_out_rsp_t  : type                         = axi::axi_default_pkg::rsp_t               ,
+    param floo_req_t          : type                         = floo_default_chimney_pkg::nw_req_t        ,
+    param floo_rsp_t          : type                         = floo_default_chimney_pkg::nw_rsp_t        ,
+    param floo_wide_t         : type                         = floo_default_chimney_pkg::nw_wide_t       ,
+    param sram_cfg_t          : type                         = logic                                     ,
+    param user_narrow_struct_t: type                         = floo_default_chimney_pkg::nw_user_struct_t,
+    param user_wide_struct_t  : type                         = floo_default_chimney_pkg::nw_user_struct_t,
+) (
+    clk_i               : input  clock                                                                    ,
+    rst_ni              : input  reset                                                                    ,
+    test_enable_i       : input  logic                                                                    ,
+    sram_cfg_i          : input  sram_cfg_t                                                               ,
+    axi_narrow_in_req_i : input  axi_narrow_in_req_t                                                      ,
+    axi_narrow_in_rsp_o : output axi_narrow_in_rsp_t                                                      ,
+    axi_narrow_out_req_o: output axi_narrow_out_req_t                                                     ,
+    axi_narrow_out_rsp_i: input  axi_narrow_out_rsp_t                                                     ,
+    axi_wide_in_req_i   : input  axi_wide_in_req_t                                                        ,
+    axi_wide_in_rsp_o   : output axi_wide_in_rsp_t                                                        ,
+    axi_wide_out_req_o  : output axi_wide_out_req_t                                                       ,
+    axi_wide_out_rsp_i  : input  axi_wide_out_rsp_t                                                       ,
+    id_i                : input  id_t                                                                     ,
+    route_table_i       : input  route_t             <common_cells::cc_pkg::iomsb(RouteCfg.NumRoutes) + 1>,
+    floo_req_o          : output floo_req_t                                                               ,
+    floo_rsp_o          : output floo_rsp_t                                                               ,
+    floo_wide_o         : output floo_wide_t                                                              ,
+    floo_req_i          : input  floo_req_t                                                               ,
+    floo_rsp_i          : input  floo_rsp_t                                                               ,
+    floo_wide_i         : input  floo_wide_t                                                              ,
+) {
+    import floo_pkg::*;
+    import floo_pkg::nw_ch_e::*;
+    import floo_pkg::vc_e::*;
+    import floo_pkg::collect_reserved_op_e::*;
+
+    function is_multicast_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return op == Multicast;
+    }
+
+    function is_parallel_reduction_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return (op == LsbAnd) || (op == CollectB) || (op == SelectAW);
+    }
+
+    function is_seq_reduction_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return (op == SeqAW) || (op >= NumReservedCollectOps);
+    }
+
+    function is_reduction_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return (op == LsbAnd) || (op == SelectAW) || is_seq_reduction_op(op);
+    }
+
+    type axi_addr_t          = logic<common_cells::cc_pkg::iomsb(AxiCfgN.AddrWidth) + 1>    ;
+    type axi_narrow_in_id_t  = logic<common_cells::cc_pkg::iomsb(AxiCfgN.InIdWidth) + 1>    ;
+    type axi_narrow_out_id_t = logic<common_cells::cc_pkg::iomsb(AxiCfgN.OutIdWidth) + 1>   ;
+    type axi_narrow_user_t   = logic<common_cells::cc_pkg::iomsb(AxiCfgN.UserWidth) + 1>    ;
+    type axi_narrow_data_t   = logic<common_cells::cc_pkg::iomsb(AxiCfgN.DataWidth) + 1>    ;
+    type axi_narrow_strb_t   = logic<common_cells::cc_pkg::iomsb(AxiCfgN.DataWidth / 8) + 1>;
+    type axi_wide_in_id_t    = logic<common_cells::cc_pkg::iomsb(AxiCfgW.InIdWidth) + 1>    ;
+    type axi_wide_out_id_t   = logic<common_cells::cc_pkg::iomsb(AxiCfgW.OutIdWidth) + 1>   ;
+    type axi_wide_user_t     = logic<common_cells::cc_pkg::iomsb(AxiCfgW.UserWidth) + 1>    ;
+    type axi_wide_data_t     = logic<common_cells::cc_pkg::iomsb(AxiCfgW.DataWidth) + 1>    ;
+    type axi_wide_strb_t     = logic<common_cells::cc_pkg::iomsb(AxiCfgW.DataWidth / 8) + 1>;
+
+    struct axi_narrow_aw_chan_t {
+        id    : axi_narrow_in_id_t    ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_narrow_user_t     ,
+    }
+
+    struct axi_narrow_w_chan_t {
+        data: axi_narrow_data_t,
+        strb: axi_narrow_strb_t,
+        last: logic            ,
+        user: axi_narrow_user_t,
+    }
+
+    struct axi_narrow_b_chan_t {
+        id  : axi_narrow_in_id_t  ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_narrow_user_t   ,
+    }
+
+    struct axi_narrow_ar_chan_t {
+        id    : axi_narrow_in_id_t    ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : axi_narrow_user_t     ,
+    }
+
+    struct axi_narrow_r_chan_t {
+        id  : axi_narrow_in_id_t  ,
+        data: axi_narrow_data_t   ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: axi_narrow_user_t   ,
+    }
+
+    struct axi_narrow_req_t {
+        aw      : axi_narrow_aw_chan_t,
+        aw_valid: logic               ,
+        w       : axi_narrow_w_chan_t ,
+        w_valid : logic               ,
+        b_ready : logic               ,
+        ar      : axi_narrow_ar_chan_t,
+        ar_valid: logic               ,
+        r_ready : logic               ,
+    }
+
+    struct axi_narrow_rsp_t {
+        aw_ready: logic              ,
+        ar_ready: logic              ,
+        w_ready : logic              ,
+        b_valid : logic              ,
+        b       : axi_narrow_b_chan_t,
+        r_valid : logic              ,
+        r       : axi_narrow_r_chan_t,
+    }
+
+    struct axi_wide_aw_chan_t {
+        id    : axi_wide_in_id_t      ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_wide_user_t       ,
+    }
+
+    struct axi_wide_w_chan_t {
+        data: axi_wide_data_t,
+        strb: axi_wide_strb_t,
+        last: logic          ,
+        user: axi_wide_user_t,
+    }
+
+    struct axi_wide_b_chan_t {
+        id  : axi_wide_in_id_t    ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_wide_user_t     ,
+    }
+
+    struct axi_wide_ar_chan_t {
+        id    : axi_wide_in_id_t      ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : axi_wide_user_t       ,
+    }
+
+    struct axi_wide_r_chan_t {
+        id  : axi_wide_in_id_t    ,
+        data: axi_wide_data_t     ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: axi_wide_user_t     ,
+    }
+
+    struct axi_wide_req_t {
+        aw      : axi_wide_aw_chan_t,
+        aw_valid: logic             ,
+        w       : axi_wide_w_chan_t ,
+        w_valid : logic             ,
+        b_ready : logic             ,
+        ar      : axi_wide_ar_chan_t,
+        ar_valid: logic             ,
+        r_ready : logic             ,
+    }
+
+    struct axi_wide_rsp_t {
+        aw_ready: logic            ,
+        ar_ready: logic            ,
+        w_ready : logic            ,
+        b_valid : logic            ,
+        b       : axi_wide_b_chan_t,
+        r_valid : logic            ,
+        r       : axi_wide_r_chan_t,
+    }
+
+    struct axi_wide_out_aw_chan_t {
+        id    : axi_wide_out_id_t     ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_wide_user_t       ,
+    }
+
+    struct axi_narrow_out_aw_chan_t {
+        id    : axi_narrow_out_id_t   ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_narrow_user_t     ,
+    }
+
+    struct floo_axi_narrow_aw_flit_t {
+        hdr    : hdr_t                                                                                          ,
+        payload: axi_narrow_aw_chan_t                                                                           ,
+        rsvd   : logic               <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowAw)>,
+    }
+
+    struct floo_axi_narrow_w_flit_t {
+        hdr    : hdr_t                                                                                        ,
+        payload: axi_narrow_w_chan_t                                                                          ,
+        rsvd   : logic              <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowW)>,
+    }
+
+    struct floo_axi_narrow_ar_flit_t {
+        hdr    : hdr_t                                                                                          ,
+        payload: axi_narrow_ar_chan_t                                                                           ,
+        rsvd   : logic               <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowAr)>,
+    }
+
+    struct floo_axi_wide_ar_flit_t {
+        hdr    : hdr_t                                                                                      ,
+        payload: axi_wide_ar_chan_t                                                                         ,
+        rsvd   : logic             <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideAr)>,
+    }
+
+    type floo_req_payload_t = logic<floo_pkg::get_max_nw_payload_bits(
+        AxiCfgN,
+        AxiCfgW,
+        floo_pkg::floo_chan_e::FlooReq,
+    )>;
+
+    struct floo_req_generic_flit_t {
+        hdr    : hdr_t             ,
+        payload: floo_req_payload_t,
+    }
+
+    struct floo_axi_narrow_b_flit_t {
+        hdr    : hdr_t                                                                                        ,
+        payload: axi_narrow_b_chan_t                                                                          ,
+        rsvd   : logic              <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowB)>,
+    }
+
+    struct floo_axi_narrow_r_flit_t {
+        hdr    : hdr_t                                                                                        ,
+        payload: axi_narrow_r_chan_t                                                                          ,
+        rsvd   : logic              <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::NarrowR)>,
+    }
+
+    struct floo_axi_wide_b_flit_t {
+        hdr    : hdr_t                                                                                    ,
+        payload: axi_wide_b_chan_t                                                                        ,
+        rsvd   : logic            <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideB)>,
+    }
+
+    type floo_rsp_payload_t = logic<floo_pkg::get_max_nw_payload_bits(
+        AxiCfgN,
+        AxiCfgW,
+        floo_pkg::floo_chan_e::FlooRsp,
+    )>;
+
+    struct floo_rsp_generic_flit_t {
+        hdr    : hdr_t             ,
+        payload: floo_rsp_payload_t,
+    }
+
+    struct floo_axi_wide_aw_flit_t {
+        hdr    : hdr_t                                                                                      ,
+        payload: axi_wide_aw_chan_t                                                                         ,
+        rsvd   : logic             <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideAw)>,
+    }
+
+    struct floo_axi_wide_w_flit_t {
+        hdr    : hdr_t                                                                                    ,
+        payload: axi_wide_w_chan_t                                                                        ,
+        rsvd   : logic            <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideW)>,
+    }
+
+    struct floo_axi_wide_r_flit_t {
+        hdr    : hdr_t                                                                                    ,
+        payload: axi_wide_r_chan_t                                                                        ,
+        rsvd   : logic            <floo_pkg::get_nw_rsvd_bits(AxiCfgN, AxiCfgW, floo_pkg::nw_ch_e::WideR)>,
+    }
+
+    type floo_wide_payload_t = logic<floo_pkg::get_max_nw_payload_bits(
+        AxiCfgN,
+        AxiCfgW,
+        floo_pkg::floo_chan_e::FlooWide,
+    )>;
+
+    struct floo_wide_generic_flit_t {
+        hdr    : hdr_t              ,
+        payload: floo_wide_payload_t,
+    }
+
+    union floo_req_chan_t {
+        narrow_aw: floo_axi_narrow_aw_flit_t,
+        narrow_w : floo_axi_narrow_w_flit_t ,
+        narrow_ar: floo_axi_narrow_ar_flit_t,
+        wide_ar  : floo_axi_wide_ar_flit_t  ,
+        generic  : floo_req_generic_flit_t  ,
+    }
+
+    union floo_rsp_chan_t {
+        narrow_b: floo_axi_narrow_b_flit_t,
+        narrow_r: floo_axi_narrow_r_flit_t,
+        wide_b  : floo_axi_wide_b_flit_t  ,
+        generic : floo_rsp_generic_flit_t ,
+    }
+
+    union floo_wide_chan_t {
+        wide_aw: floo_axi_wide_aw_flit_t ,
+        wide_w : floo_axi_wide_w_flit_t  ,
+        wide_r : floo_axi_wide_r_flit_t  ,
+        generic: floo_wide_generic_flit_t,
+    }
+
+    type user_mask_t = axi_addr_t;
+
+    const EnDecoupledRW      : bit                           = (WideRwDecouple != floo_pkg::wide_rw_decouple_e::None);
+    const NumVirtualChannels : u32                           = if (WideRwDecouple
+        == floo_pkg::wide_rw_decouple_e::None) ?
+        1
+    :
+        2
+    ;
+    const NumWidePhysChannels: u32                           = if (WideRwDecouple
+        == floo_pkg::wide_rw_decouple_e::Phys) ?
+        2
+    :
+        1
+    ;
+    const CollectOpCfg       : floo_pkg::collect_op_fe_cfg_t = RouteCfg.CollectiveCfg.OpCfg;
+
+    var axi_narrow_req_in       : axi_narrow_req_t;
+    var axi_narrow_rsp_out      : axi_narrow_rsp_t;
+    var axi_wide_req_in         : axi_wide_req_t  ;
+    var axi_wide_rsp_out        : axi_wide_rsp_t  ;
+    var axi_narrow_req_in_mask  : user_mask_t     ;
+    var axi_wide_req_in_mask    : user_mask_t     ;
+    var axi_narrow_req_in_red_op: collect_op_t    ;
+    var axi_wide_req_in_red_op  : collect_op_t    ;
+
+    var axi_narrow_aw_queue          : axi_narrow_aw_chan_t;
+    var axi_narrow_ar_queue          : axi_narrow_ar_chan_t;
+    var axi_wide_aw_queue            : axi_wide_aw_chan_t  ;
+    var axi_wide_ar_queue            : axi_wide_ar_chan_t  ;
+    var axi_narrow_aw_queue_valid_out: logic               ;
+    var axi_narrow_aw_queue_ready_in : logic               ;
+    var axi_narrow_ar_queue_valid_out: logic               ;
+    var axi_narrow_ar_queue_ready_in : logic               ;
+    var axi_wide_aw_queue_valid_out  : logic               ;
+    var axi_wide_aw_queue_ready_in   : logic               ;
+    var axi_wide_ar_queue_valid_out  : logic               ;
+    var axi_wide_ar_queue_ready_in   : logic               ;
+    var axi_narrow_mask_queue        : user_mask_t         ;
+    var axi_wide_mask_queue          : user_mask_t         ;
+    var axi_narrow_red_op_queue      : collect_op_t        ;
+    var axi_wide_red_op_queue        : collect_op_t        ;
+
+    var floo_req_arb_in      : floo_req_chan_t <4>;
+    var floo_rsp_arb_in      : floo_rsp_chan_t <3>;
+    var floo_wide_arb_in     : floo_wide_chan_t<3>;
+    var floo_req_arb_req_in  : logic           <4>;
+    var floo_req_arb_gnt_out : logic           <4>;
+    var floo_rsp_arb_req_in  : logic           <3>;
+    var floo_rsp_arb_gnt_out : logic           <3>;
+    var floo_wide_arb_req_in : logic           <3>;
+    var floo_wide_arb_gnt_out: logic           <3>;
+
+    var floo_req_in          : floo_req_chan_t                   ;
+    var floo_rsp_in          : floo_rsp_chan_t                   ;
+    var floo_wide_in_q       : floo_wide_chan_t                  ;
+    var floo_req_in_valid    : logic                             ;
+    var floo_rsp_in_valid    : logic                             ;
+    var floo_wide_in_valid_q : logic                             ;
+    var floo_req_out_ready   : logic                             ;
+    var floo_rsp_out_ready   : logic                             ;
+    var floo_wide_out_ready_q: logic                             ;
+    var axi_valid_in         : logic           <NumNWAxiChannels>;
+    var axi_ready_out        : logic           <NumNWAxiChannels>;
+
+    var floo_narrow_aw: floo_axi_narrow_aw_flit_t;
+    var floo_narrow_ar: floo_axi_narrow_ar_flit_t;
+    var floo_narrow_w : floo_axi_narrow_w_flit_t ;
+    var floo_narrow_b : floo_axi_narrow_b_flit_t ;
+    var floo_narrow_r : floo_axi_narrow_r_flit_t ;
+    var floo_wide_aw  : floo_axi_wide_aw_flit_t  ;
+    var floo_wide_ar  : floo_axi_wide_ar_flit_t  ;
+    var floo_wide_w   : floo_axi_wide_w_flit_t   ;
+    var floo_wide_b   : floo_axi_wide_b_flit_t   ;
+    var floo_wide_r   : floo_axi_wide_r_flit_t   ;
+
+    enum aw_w_sel_e: logic {
+        SelAw,
+        SelW,
+    }
+    var narrow_aw_w_sel_q: aw_w_sel_e;
+    var narrow_aw_w_sel_d: aw_w_sel_e;
+    var wide_aw_w_sel_q  : aw_w_sel_e;
+    var wide_aw_w_sel_d  : aw_w_sel_e;
+
+    var axi_narrow_unpack_aw       : axi_narrow_aw_chan_t    ;
+    var axi_narrow_unpack_w        : axi_narrow_w_chan_t     ;
+    var axi_narrow_unpack_b        : axi_narrow_b_chan_t     ;
+    var axi_narrow_unpack_ar       : axi_narrow_ar_chan_t    ;
+    var axi_narrow_unpack_r        : axi_narrow_r_chan_t     ;
+    var axi_wide_unpack_aw         : axi_wide_aw_chan_t      ;
+    var axi_wide_unpack_w          : axi_wide_w_chan_t       ;
+    var axi_wide_unpack_b          : axi_wide_b_chan_t       ;
+    var axi_wide_unpack_ar         : axi_wide_ar_chan_t      ;
+    var axi_wide_unpack_r          : axi_wide_r_chan_t       ;
+    var floo_req_unpack_generic    : floo_req_generic_flit_t ;
+    var floo_rsp_unpack_generic    : floo_rsp_generic_flit_t ;
+    var floo_wide_unpack_generic_rd: floo_wide_generic_flit_t;
+    var floo_wide_unpack_generic_wr: floo_wide_generic_flit_t;
+
+    var axi_narrow_meta_buf_req_in : axi_narrow_req_t    ;
+    var axi_narrow_meta_buf_rsp_out: axi_narrow_rsp_t    ;
+    var axi_narrow_meta_buf_req_out: axi_narrow_out_req_t;
+    var axi_narrow_meta_buf_rsp_in : axi_narrow_out_rsp_t;
+    var axi_wide_meta_buf_req_in   : axi_wide_req_t      ;
+    var axi_wide_meta_buf_rsp_out  : axi_wide_rsp_t      ;
+    var axi_wide_meta_buf_req_out  : axi_wide_out_req_t  ;
+    var axi_wide_meta_buf_rsp_in   : axi_wide_out_rsp_t  ;
+
+    struct narrow_meta_buf_t {
+        id : axi_narrow_in_id_t,
+        hdr: hdr_t             ,
+    }
+
+    struct wide_meta_buf_t {
+        id : axi_wide_in_id_t,
+        hdr: hdr_t           ,
+    }
+
+    var dst_id          : dst_t<NumNWAxiChannels>;
+    var narrow_aw_id_q  : dst_t                  ;
+    var wide_aw_id_q    : dst_t                  ;
+    var narrow_aw_mask_q: id_t                   ;
+    var wide_aw_mask_q  : id_t                   ;
+    var collective_mask : id_t <NumNWAxiChannels>;
+    var id_out          : id_t <NumNWAxiChannels>;
+    var mask_id         : id_t <NumNWAxiChannels>;
+
+    var narrow_aw_buf_hdr_in : narrow_meta_buf_t;
+    var narrow_aw_buf_hdr_out: narrow_meta_buf_t;
+    var narrow_ar_buf_hdr_in : narrow_meta_buf_t;
+    var narrow_ar_buf_hdr_out: narrow_meta_buf_t;
+    var wide_aw_buf_hdr_in   : wide_meta_buf_t  ;
+    var wide_aw_buf_hdr_out  : wide_meta_buf_t  ;
+    var wide_ar_buf_hdr_in   : wide_meta_buf_t  ;
+    var wide_ar_buf_hdr_out  : wide_meta_buf_t  ;
+
+    var floo_wide_req_arb_gnt_in   : logic;
+    var floo_wide_req_arb_valid_out: logic;
+
+    var floo_wide_in_wr       : floo_wide_chan_t;
+    var floo_wide_in_rd       : floo_wide_chan_t;
+    var floo_wide_in_wr_valid : logic           ;
+    var floo_wide_in_rd_valid : logic           ;
+    var floo_wide_out_wr_ready: logic           ;
+    var floo_wide_out_rd_ready: logic           ;
+
+    var floo_wide_in       : floo_wide_chan_t;
+    var floo_wide_in_valid : logic           ;
+    var floo_wide_out_ready: logic           ;
+
+    if EnDecoupledRW :gen_vc_demux {
+        assign floo_wide_in_wr_valid    = floo_wide_i.valid[Write];
+        assign floo_wide_in_rd_valid    = floo_wide_i.valid[Read];
+        assign floo_wide_o.ready[Write] = floo_wide_out_wr_ready;
+        assign floo_wide_o.ready[Read]  = floo_wide_out_rd_ready;
+        if NumWidePhysChannels == 1 :gen_single_phys_ch {
+            assign floo_wide_in_wr = floo_wide_i.wide;
+            assign floo_wide_in_rd = floo_wide_i.wide;
+
+            if VcImpl == floo_pkg::vc_impl_e::VcCredit :gen_credit_support {
+                always_ff (clk_i, rst_ni) {
+                    if_reset {
+                        floo_wide_o.credit[Write] = 1'b0;
+                    } else {
+                        floo_wide_o.credit[Write] = floo_wide_in_wr_valid & floo_wide_out_wr_ready;
+                    }
+                }
+                always_ff (clk_i, rst_ni) {
+                    if_reset {
+                        floo_wide_o.credit[Read] = 1'b0;
+                    } else {
+                        floo_wide_o.credit[Read] = floo_wide_in_rd_valid & floo_wide_out_rd_ready;
+                    }
+                }
+            } else :gen_no_credit_support {
+                assign floo_wide_o.credit = '0;
+            }
+        } else if NumWidePhysChannels == 2 :gen_dual_phys_ch {
+            assign floo_wide_in_wr = floo_wide_i.wide[Write];
+            assign floo_wide_in_rd = floo_wide_i.wide[Read];
+        }
+    } else :gen_no_vc_demux {
+        assign floo_wide_in       = floo_wide_i.wide;
+        assign floo_wide_in_valid = floo_wide_i.valid;
+        assign floo_wide_o.ready  = floo_wide_out_ready;
+    }
+
+    if ChimneyCfgN.EnMgrPort :gen_narrow_sbr_port {
+        assign axi_narrow_req_in.aw.id      = axi_narrow_in_req_i.aw.id;
+        assign axi_narrow_req_in.aw.addr    = axi_narrow_in_req_i.aw.addr;
+        assign axi_narrow_req_in.aw.len     = axi_narrow_in_req_i.aw.len;
+        assign axi_narrow_req_in.aw.size    = axi_narrow_in_req_i.aw.size;
+        assign axi_narrow_req_in.aw.burst   = axi_narrow_in_req_i.aw.burst;
+        assign axi_narrow_req_in.aw.lock    = axi_narrow_in_req_i.aw.lock;
+        assign axi_narrow_req_in.aw.cache   = axi_narrow_in_req_i.aw.cache;
+        assign axi_narrow_req_in.aw.prot    = axi_narrow_in_req_i.aw.prot;
+        assign axi_narrow_req_in.aw.qos     = axi_narrow_in_req_i.aw.qos;
+        assign axi_narrow_req_in.aw.region  = axi_narrow_in_req_i.aw.region;
+        assign axi_narrow_req_in.aw.atop    = axi_narrow_in_req_i.aw.atop;
+        assign axi_narrow_req_in.aw.user    = axi_narrow_in_req_i.aw.user;
+        assign axi_narrow_req_in.aw_valid   = axi_narrow_in_req_i.aw_valid;
+        assign axi_narrow_req_in.w.data     = axi_narrow_in_req_i.w.data;
+        assign axi_narrow_req_in.w.strb     = axi_narrow_in_req_i.w.strb;
+        assign axi_narrow_req_in.w.last     = axi_narrow_in_req_i.w.last;
+        assign axi_narrow_req_in.w.user     = axi_narrow_in_req_i.w.user;
+        assign axi_narrow_req_in.w_valid    = axi_narrow_in_req_i.w_valid;
+        assign axi_narrow_req_in.b_ready    = axi_narrow_in_req_i.b_ready;
+        assign axi_narrow_req_in.ar.id      = axi_narrow_in_req_i.ar.id;
+        assign axi_narrow_req_in.ar.addr    = axi_narrow_in_req_i.ar.addr;
+        assign axi_narrow_req_in.ar.len     = axi_narrow_in_req_i.ar.len;
+        assign axi_narrow_req_in.ar.size    = axi_narrow_in_req_i.ar.size;
+        assign axi_narrow_req_in.ar.burst   = axi_narrow_in_req_i.ar.burst;
+        assign axi_narrow_req_in.ar.lock    = axi_narrow_in_req_i.ar.lock;
+        assign axi_narrow_req_in.ar.cache   = axi_narrow_in_req_i.ar.cache;
+        assign axi_narrow_req_in.ar.prot    = axi_narrow_in_req_i.ar.prot;
+        assign axi_narrow_req_in.ar.qos     = axi_narrow_in_req_i.ar.qos;
+        assign axi_narrow_req_in.ar.region  = axi_narrow_in_req_i.ar.region;
+        assign axi_narrow_req_in.ar.user    = axi_narrow_in_req_i.ar.user;
+        assign axi_narrow_req_in.ar_valid   = axi_narrow_in_req_i.ar_valid;
+        assign axi_narrow_req_in.r_ready    = axi_narrow_in_req_i.r_ready;
+        assign axi_narrow_in_rsp_o.aw_ready = axi_narrow_rsp_out.aw_ready;
+        assign axi_narrow_in_rsp_o.ar_ready = axi_narrow_rsp_out.ar_ready;
+        assign axi_narrow_in_rsp_o.w_ready  = axi_narrow_rsp_out.w_ready;
+        assign axi_narrow_in_rsp_o.b_valid  = axi_narrow_rsp_out.b_valid;
+        assign axi_narrow_in_rsp_o.b.id     = axi_narrow_rsp_out.b.id;
+        assign axi_narrow_in_rsp_o.b.resp   = axi_narrow_rsp_out.b.resp;
+        assign axi_narrow_in_rsp_o.b.user   = axi_narrow_rsp_out.b.user;
+        assign axi_narrow_in_rsp_o.r_valid  = axi_narrow_rsp_out.r_valid;
+        assign axi_narrow_in_rsp_o.r.id     = axi_narrow_rsp_out.r.id;
+        assign axi_narrow_in_rsp_o.r.data   = axi_narrow_rsp_out.r.data;
+        assign axi_narrow_in_rsp_o.r.resp   = axi_narrow_rsp_out.r.resp;
+        assign axi_narrow_in_rsp_o.r.last   = axi_narrow_rsp_out.r.last;
+        assign axi_narrow_in_rsp_o.r.user   = axi_narrow_rsp_out.r.user;
+
+        if en_narrow_collective(CollectOpCfg) :gen_narrow_collective_info {
+            var user: user_narrow_struct_t;
+            assign user                     = axi_narrow_in_req_i.aw.user;
+            assign axi_narrow_req_in_mask   = user.collective_mask;
+            assign axi_narrow_req_in_red_op = user.collective_op as collect_op_t;
+        } else :gen_no_narrow_collective_info {
+            assign axi_narrow_req_in_mask   = '0;
+            assign axi_narrow_req_in_red_op = '0;
+        }
+
+        if ChimneyCfgN.CutAx :gen_ax_cuts {
+            inst i_narrow_aw_queue: common_cells::cc_spill_register #(
+                data_t: axi_narrow_aw_chan_t,
+            ) (
+                clk_i                                 ,
+                rst_ni                                ,
+                clr_i  : 1'b0                         ,
+                data_i : axi_narrow_req_in.aw         ,
+                valid_i: axi_narrow_req_in.aw_valid   ,
+                ready_o: axi_narrow_rsp_out.aw_ready  ,
+                data_o : axi_narrow_aw_queue          ,
+                valid_o: axi_narrow_aw_queue_valid_out,
+                ready_i: axi_narrow_aw_queue_ready_in ,
+            );
+
+            inst i_narrow_ar_queue: common_cells::cc_spill_register #(
+                data_t: axi_narrow_ar_chan_t,
+            ) (
+                clk_i                                 ,
+                rst_ni                                ,
+                clr_i  : 1'b0                         ,
+                data_i : axi_narrow_req_in.ar         ,
+                valid_i: axi_narrow_req_in.ar_valid   ,
+                ready_o: axi_narrow_rsp_out.ar_ready  ,
+                data_o : axi_narrow_ar_queue          ,
+                valid_o: axi_narrow_ar_queue_valid_out,
+                ready_i: axi_narrow_ar_queue_ready_in ,
+            );
+
+            if en_narrow_collective(CollectOpCfg) :gen_collective_cuts {
+                inst i_narrow_usermask_queue: common_cells::cc_spill_register #(
+                    data_t: user_mask_t,
+                ) (
+                    clk_i                                ,
+                    rst_ni                               ,
+                    clr_i  : 1'b0                        ,
+                    data_i : axi_narrow_req_in_mask      ,
+                    valid_i: axi_narrow_req_in.aw_valid  ,
+                    ready_o: _                           ,
+                    data_o : axi_narrow_mask_queue       ,
+                    valid_o: _                           ,
+                    ready_i: axi_narrow_aw_queue_ready_in,
+                );
+                inst i_coll_operation_queue: common_cells::cc_spill_register #(
+                    data_t: collect_op_t,
+                ) (
+                    clk_i                                ,
+                    rst_ni                               ,
+                    clr_i  : 1'b0                        ,
+                    data_i : axi_narrow_req_in_red_op    ,
+                    valid_i: axi_narrow_req_in.aw_valid  ,
+                    ready_o: _                           ,
+                    data_o : axi_narrow_red_op_queue     ,
+                    valid_o: _                           ,
+                    ready_i: axi_narrow_aw_queue_ready_in,
+                );
+            } else :gen_no_collective_cuts {
+                assign axi_narrow_mask_queue   = '0;
+                assign axi_narrow_red_op_queue = '0;
+            }
+        } else :gen_ax_no_cuts {
+            assign axi_narrow_aw_queue           = axi_narrow_req_in.aw;
+            assign axi_narrow_aw_queue_valid_out = axi_narrow_req_in.aw_valid;
+            assign axi_narrow_rsp_out.aw_ready   = axi_narrow_aw_queue_ready_in;
+            assign axi_narrow_ar_queue           = axi_narrow_req_in.ar;
+            assign axi_narrow_ar_queue_valid_out = axi_narrow_req_in.ar_valid;
+            assign axi_narrow_rsp_out.ar_ready   = axi_narrow_ar_queue_ready_in;
+            assign axi_narrow_mask_queue         = axi_narrow_req_in_mask;
+            assign axi_narrow_red_op_queue       = axi_narrow_req_in_red_op;
+        }
+    } else :gen_narrow_err_slv_port {
+        inst i_axi_err_slv: axi::axi_err_slv #(
+            AxiIdWidth: AxiCfgN.InIdWidth  ,
+            ATOPs     : AtopSupport        ,
+            axi_req_t : axi_narrow_in_req_t,
+            axi_resp_t: axi_narrow_in_rsp_t,
+        ) (
+            clk_i     : clk_i              ,
+            rst_ni    : rst_ni             ,
+            slv_req_i : axi_narrow_in_req_i,
+            slv_resp_o: axi_narrow_in_rsp_o,
+        );
+        assign axi_narrow_req_in             = '0;
+        assign axi_narrow_aw_queue           = '0;
+        assign axi_narrow_ar_queue           = '0;
+        assign axi_narrow_aw_queue_valid_out = 1'b0;
+        assign axi_narrow_ar_queue_valid_out = 1'b0;
+        assign axi_narrow_mask_queue         = '0;
+        assign axi_narrow_red_op_queue       = '0;
+    }
+
+    if ChimneyCfgW.EnMgrPort :gen_wide_sbr_port {
+        assign axi_wide_req_in.aw.id      = axi_wide_in_req_i.aw.id;
+        assign axi_wide_req_in.aw.addr    = axi_wide_in_req_i.aw.addr;
+        assign axi_wide_req_in.aw.len     = axi_wide_in_req_i.aw.len;
+        assign axi_wide_req_in.aw.size    = axi_wide_in_req_i.aw.size;
+        assign axi_wide_req_in.aw.burst   = axi_wide_in_req_i.aw.burst;
+        assign axi_wide_req_in.aw.lock    = axi_wide_in_req_i.aw.lock;
+        assign axi_wide_req_in.aw.cache   = axi_wide_in_req_i.aw.cache;
+        assign axi_wide_req_in.aw.prot    = axi_wide_in_req_i.aw.prot;
+        assign axi_wide_req_in.aw.qos     = axi_wide_in_req_i.aw.qos;
+        assign axi_wide_req_in.aw.region  = axi_wide_in_req_i.aw.region;
+        assign axi_wide_req_in.aw.atop    = axi_wide_in_req_i.aw.atop;
+        assign axi_wide_req_in.aw.user    = axi_wide_in_req_i.aw.user;
+        assign axi_wide_req_in.aw_valid   = axi_wide_in_req_i.aw_valid;
+        assign axi_wide_req_in.w.data     = axi_wide_in_req_i.w.data;
+        assign axi_wide_req_in.w.strb     = axi_wide_in_req_i.w.strb;
+        assign axi_wide_req_in.w.last     = axi_wide_in_req_i.w.last;
+        assign axi_wide_req_in.w.user     = axi_wide_in_req_i.w.user;
+        assign axi_wide_req_in.w_valid    = axi_wide_in_req_i.w_valid;
+        assign axi_wide_req_in.b_ready    = axi_wide_in_req_i.b_ready;
+        assign axi_wide_req_in.ar.id      = axi_wide_in_req_i.ar.id;
+        assign axi_wide_req_in.ar.addr    = axi_wide_in_req_i.ar.addr;
+        assign axi_wide_req_in.ar.len     = axi_wide_in_req_i.ar.len;
+        assign axi_wide_req_in.ar.size    = axi_wide_in_req_i.ar.size;
+        assign axi_wide_req_in.ar.burst   = axi_wide_in_req_i.ar.burst;
+        assign axi_wide_req_in.ar.lock    = axi_wide_in_req_i.ar.lock;
+        assign axi_wide_req_in.ar.cache   = axi_wide_in_req_i.ar.cache;
+        assign axi_wide_req_in.ar.prot    = axi_wide_in_req_i.ar.prot;
+        assign axi_wide_req_in.ar.qos     = axi_wide_in_req_i.ar.qos;
+        assign axi_wide_req_in.ar.region  = axi_wide_in_req_i.ar.region;
+        assign axi_wide_req_in.ar.user    = axi_wide_in_req_i.ar.user;
+        assign axi_wide_req_in.ar_valid   = axi_wide_in_req_i.ar_valid;
+        assign axi_wide_req_in.r_ready    = axi_wide_in_req_i.r_ready;
+        assign axi_wide_in_rsp_o.aw_ready = axi_wide_rsp_out.aw_ready;
+        assign axi_wide_in_rsp_o.ar_ready = axi_wide_rsp_out.ar_ready;
+        assign axi_wide_in_rsp_o.w_ready  = axi_wide_rsp_out.w_ready;
+        assign axi_wide_in_rsp_o.b_valid  = axi_wide_rsp_out.b_valid;
+        assign axi_wide_in_rsp_o.b.id     = axi_wide_rsp_out.b.id;
+        assign axi_wide_in_rsp_o.b.resp   = axi_wide_rsp_out.b.resp;
+        assign axi_wide_in_rsp_o.b.user   = axi_wide_rsp_out.b.user;
+        assign axi_wide_in_rsp_o.r_valid  = axi_wide_rsp_out.r_valid;
+        assign axi_wide_in_rsp_o.r.id     = axi_wide_rsp_out.r.id;
+        assign axi_wide_in_rsp_o.r.data   = axi_wide_rsp_out.r.data;
+        assign axi_wide_in_rsp_o.r.resp   = axi_wide_rsp_out.r.resp;
+        assign axi_wide_in_rsp_o.r.last   = axi_wide_rsp_out.r.last;
+        assign axi_wide_in_rsp_o.r.user   = axi_wide_rsp_out.r.user;
+
+        if en_wide_collective(CollectOpCfg) :gen_wide_collective_info {
+            var user: user_wide_struct_t;
+            assign user                   = axi_wide_in_req_i.aw.user;
+            assign axi_wide_req_in_mask   = user.collective_mask;
+            assign axi_wide_req_in_red_op = user.collective_op as collect_op_t;
+        } else :gen_no_wide_collective_info {
+            assign axi_wide_req_in_mask   = '0;
+            assign axi_wide_req_in_red_op = '0;
+        }
+
+        if ChimneyCfgW.CutAx :gen_ax_cuts {
+            inst i_wide_aw_queue: common_cells::cc_spill_register #(
+                data_t: axi_wide_aw_chan_t,
+            ) (
+                clk_i                               ,
+                rst_ni                              ,
+                clr_i  : 1'b0                       ,
+                data_i : axi_wide_req_in.aw         ,
+                valid_i: axi_wide_req_in.aw_valid   ,
+                ready_o: axi_wide_rsp_out.aw_ready  ,
+                data_o : axi_wide_aw_queue          ,
+                valid_o: axi_wide_aw_queue_valid_out,
+                ready_i: axi_wide_aw_queue_ready_in ,
+            );
+
+            inst i_wide_ar_queue: common_cells::cc_spill_register #(
+                data_t: axi_wide_ar_chan_t,
+            ) (
+                clk_i                               ,
+                rst_ni                              ,
+                clr_i  : 1'b0                       ,
+                data_i : axi_wide_req_in.ar         ,
+                valid_i: axi_wide_req_in.ar_valid   ,
+                ready_o: axi_wide_rsp_out.ar_ready  ,
+                data_o : axi_wide_ar_queue          ,
+                valid_o: axi_wide_ar_queue_valid_out,
+                ready_i: axi_wide_ar_queue_ready_in ,
+            );
+
+            if en_wide_collective(CollectOpCfg) :gen_collective_cuts {
+                inst i_wide_usermask_queue: common_cells::cc_spill_register #(
+                    data_t: user_mask_t,
+                ) (
+                    clk_i                              ,
+                    rst_ni                             ,
+                    clr_i  : 1'b0                      ,
+                    data_i : axi_wide_req_in_mask      ,
+                    valid_i: axi_wide_req_in.aw_valid  ,
+                    ready_o: _                         ,
+                    data_o : axi_wide_mask_queue       ,
+                    valid_o: _                         ,
+                    ready_i: axi_wide_aw_queue_ready_in,
+                );
+                inst i_coll_operation_queue: common_cells::cc_spill_register #(
+                    data_t: collect_op_t,
+                ) (
+                    clk_i                              ,
+                    rst_ni                             ,
+                    clr_i  : 1'b0                      ,
+                    data_i : axi_wide_req_in_red_op    ,
+                    valid_i: axi_wide_req_in.aw_valid  ,
+                    ready_o: _                         ,
+                    data_o : axi_wide_red_op_queue     ,
+                    valid_o: _                         ,
+                    ready_i: axi_wide_aw_queue_ready_in,
+                );
+            } else :gen_no_collective_cuts {
+                assign axi_wide_mask_queue   = '0;
+                assign axi_wide_red_op_queue = '0;
+            }
+        } else :gen_ax_no_cuts {
+            assign axi_wide_aw_queue           = axi_wide_req_in.aw;
+            assign axi_wide_aw_queue_valid_out = axi_wide_req_in.aw_valid;
+            assign axi_wide_rsp_out.aw_ready   = axi_wide_aw_queue_ready_in;
+            assign axi_wide_ar_queue           = axi_wide_req_in.ar;
+            assign axi_wide_ar_queue_valid_out = axi_wide_req_in.ar_valid;
+            assign axi_wide_rsp_out.ar_ready   = axi_wide_ar_queue_ready_in;
+            assign axi_wide_mask_queue         = axi_wide_req_in_mask;
+            assign axi_wide_red_op_queue       = axi_wide_req_in_red_op;
+        }
+    } else :gen_wide_err_slv_port {
+        inst i_axi_err_slv: axi::axi_err_slv #(
+            AxiIdWidth: AxiCfgW.InIdWidth,
+            ATOPs     : AtopSupport      ,
+            axi_req_t : axi_wide_in_req_t,
+            axi_resp_t: axi_wide_in_rsp_t,
+        ) (
+            clk_i     : clk_i            ,
+            rst_ni    : rst_ni           ,
+            slv_req_i : axi_wide_in_req_i,
+            slv_resp_o: axi_wide_in_rsp_o,
+        );
+        assign axi_wide_req_in             = '0;
+        assign axi_wide_aw_queue           = '0;
+        assign axi_wide_ar_queue           = '0;
+        assign axi_wide_aw_queue_valid_out = 1'b0;
+        assign axi_wide_ar_queue_valid_out = 1'b0;
+        assign axi_wide_mask_queue         = '0;
+        assign axi_wide_red_op_queue       = '0;
+    }
+
+    inst i_narrow_data_req_arb: common_cells::cc_spill_register #(
+        data_t: floo_req_chan_t                            ,
+        Bypass: !(ChimneyCfgN.CutRsp && ChimneyCfgW.CutRsp),
+    ) (
+        clk_i                      ,
+        rst_ni                     ,
+        clr_i  : 1'b0              ,
+        data_i : floo_req_i.req    ,
+        valid_i: floo_req_i.valid  ,
+        ready_o: floo_req_o.ready  ,
+        data_o : floo_req_in       ,
+        valid_o: floo_req_in_valid ,
+        ready_i: floo_req_out_ready,
+    );
+
+    inst i_narrow_data_rsp_arb: common_cells::cc_spill_register #(
+        data_t: floo_rsp_chan_t                            ,
+        Bypass: !(ChimneyCfgN.CutRsp && ChimneyCfgW.CutRsp),
+    ) (
+        clk_i                      ,
+        rst_ni                     ,
+        clr_i  : 1'b0              ,
+        data_i : floo_rsp_i.rsp    ,
+        valid_i: floo_rsp_i.valid  ,
+        ready_o: floo_rsp_o.ready  ,
+        data_o : floo_rsp_in       ,
+        valid_o: floo_rsp_in_valid ,
+        ready_i: floo_rsp_out_ready,
+    );
+
+    var floo_wide_in_wr_q       : floo_wide_chan_t;
+    var floo_wide_in_rd_q       : floo_wide_chan_t;
+    var floo_wide_in_wr_valid_q : logic           ;
+    var floo_wide_in_rd_valid_q : logic           ;
+    var floo_wide_out_wr_ready_q: logic           ;
+    var floo_wide_out_rd_ready_q: logic           ;
+
+    if EnDecoupledRW :gen_spill_vc {
+        inst i_wide_wr_req_arb: common_cells::cc_spill_register #(
+            data_t: floo_wide_chan_t,
+        ) (
+            clk_i                            ,
+            rst_ni                           ,
+            clr_i  : 1'b0                    ,
+            data_i : floo_wide_in_wr         ,
+            valid_i: floo_wide_in_wr_valid   ,
+            ready_o: floo_wide_out_wr_ready  ,
+            data_o : floo_wide_in_wr_q       ,
+            valid_o: floo_wide_in_wr_valid_q ,
+            ready_i: floo_wide_out_wr_ready_q,
+        );
+        inst i_wide_rd_req_arb: common_cells::cc_spill_register #(
+            data_t: floo_wide_chan_t,
+        ) (
+            clk_i                            ,
+            rst_ni                           ,
+            clr_i  : 1'b0                    ,
+            data_i : floo_wide_in_rd         ,
+            valid_i: floo_wide_in_rd_valid   ,
+            ready_o: floo_wide_out_rd_ready  ,
+            data_o : floo_wide_in_rd_q       ,
+            valid_o: floo_wide_in_rd_valid_q ,
+            ready_i: floo_wide_out_rd_ready_q,
+        );
+    } else :gen_spill_wide {
+        inst i_wide_data_req_arb: common_cells::cc_spill_register #(
+            data_t: floo_wide_chan_t                           ,
+            Bypass: !(ChimneyCfgN.CutRsp && ChimneyCfgW.CutRsp),
+        ) (
+            clk_i                         ,
+            rst_ni                        ,
+            clr_i  : 1'b0                 ,
+            data_i : floo_wide_in         ,
+            valid_i: floo_wide_in_valid   ,
+            ready_o: floo_wide_out_ready  ,
+            data_o : floo_wide_in_q       ,
+            valid_o: floo_wide_in_valid_q ,
+            ready_i: floo_wide_out_ready_q,
+        );
+    }
+
+    var narrow_aw_out_queue_valid: logic                   ;
+    var narrow_aw_out_queue_ready: logic                   ;
+    var wide_aw_out_queue_valid  : logic                   ;
+    var wide_aw_out_queue_ready  : logic                   ;
+    var axi_narrow_aw_queue_out  : axi_narrow_out_aw_chan_t;
+    var axi_narrow_aw_queue_in   : axi_narrow_out_aw_chan_t;
+    var axi_wide_aw_queue_out    : axi_wide_out_aw_chan_t  ;
+    var axi_wide_aw_queue_in     : axi_wide_out_aw_chan_t  ;
+
+    assign axi_narrow_aw_queue_in.id     = axi_narrow_meta_buf_req_out.aw.id;
+    assign axi_narrow_aw_queue_in.addr   = axi_narrow_meta_buf_req_out.aw.addr;
+    assign axi_narrow_aw_queue_in.len    = axi_narrow_meta_buf_req_out.aw.len;
+    assign axi_narrow_aw_queue_in.size   = axi_narrow_meta_buf_req_out.aw.size;
+    assign axi_narrow_aw_queue_in.burst  = axi_narrow_meta_buf_req_out.aw.burst;
+    assign axi_narrow_aw_queue_in.lock   = axi_narrow_meta_buf_req_out.aw.lock;
+    assign axi_narrow_aw_queue_in.cache  = axi_narrow_meta_buf_req_out.aw.cache;
+    assign axi_narrow_aw_queue_in.prot   = axi_narrow_meta_buf_req_out.aw.prot;
+    assign axi_narrow_aw_queue_in.qos    = axi_narrow_meta_buf_req_out.aw.qos;
+    assign axi_narrow_aw_queue_in.region = axi_narrow_meta_buf_req_out.aw.region;
+    assign axi_narrow_aw_queue_in.atop   = axi_narrow_meta_buf_req_out.aw.atop;
+    assign axi_narrow_aw_queue_in.user   = axi_narrow_meta_buf_req_out.aw.user;
+    assign axi_wide_aw_queue_in.id       = axi_wide_meta_buf_req_out.aw.id;
+    assign axi_wide_aw_queue_in.addr     = axi_wide_meta_buf_req_out.aw.addr;
+    assign axi_wide_aw_queue_in.len      = axi_wide_meta_buf_req_out.aw.len;
+    assign axi_wide_aw_queue_in.size     = axi_wide_meta_buf_req_out.aw.size;
+    assign axi_wide_aw_queue_in.burst    = axi_wide_meta_buf_req_out.aw.burst;
+    assign axi_wide_aw_queue_in.lock     = axi_wide_meta_buf_req_out.aw.lock;
+    assign axi_wide_aw_queue_in.cache    = axi_wide_meta_buf_req_out.aw.cache;
+    assign axi_wide_aw_queue_in.prot     = axi_wide_meta_buf_req_out.aw.prot;
+    assign axi_wide_aw_queue_in.qos      = axi_wide_meta_buf_req_out.aw.qos;
+    assign axi_wide_aw_queue_in.region   = axi_wide_meta_buf_req_out.aw.region;
+    assign axi_wide_aw_queue_in.atop     = axi_wide_meta_buf_req_out.aw.atop;
+    assign axi_wide_aw_queue_in.user     = axi_wide_meta_buf_req_out.aw.user;
+
+    inst i_aw_narrow_out_queue: common_cells::cc_spill_register #(
+        data_t: axi_narrow_out_aw_chan_t,
+    ) (
+        clk_i  : clk_i                               ,
+        rst_ni : rst_ni                              ,
+        clr_i  : 1'b0                                ,
+        valid_i: axi_narrow_meta_buf_req_out.aw_valid,
+        ready_o: narrow_aw_out_queue_ready           ,
+        data_i : axi_narrow_aw_queue_in              ,
+        valid_o: narrow_aw_out_queue_valid           ,
+        ready_i: axi_narrow_out_rsp_i.aw_ready       ,
+        data_o : axi_narrow_aw_queue_out             ,
+    );
+
+    inst i_aw_out_queue: common_cells::cc_spill_register #(
+        data_t: axi_wide_out_aw_chan_t,
+    ) (
+        clk_i  : clk_i                             ,
+        rst_ni : rst_ni                            ,
+        clr_i  : 1'b0                              ,
+        valid_i: axi_wide_meta_buf_req_out.aw_valid,
+        ready_o: wide_aw_out_queue_ready           ,
+        data_i : axi_wide_aw_queue_in              ,
+        valid_o: wide_aw_out_queue_valid           ,
+        ready_i: axi_wide_out_rsp_i.aw_ready       ,
+        data_o : axi_wide_aw_queue_out             ,
+    );
+
+    if en_narrow_collective(CollectOpCfg) :gen_narr_tieoff {
+        var user_aw: user_narrow_struct_t;
+        var user_w : user_narrow_struct_t;
+
+        always_comb {
+            axi_narrow_out_req_o                = axi_narrow_meta_buf_req_out;
+            axi_narrow_out_req_o.aw_valid       = narrow_aw_out_queue_valid;
+            axi_narrow_out_req_o.aw.id          = axi_narrow_aw_queue_out.id;
+            axi_narrow_out_req_o.aw.addr        = axi_narrow_aw_queue_out.addr;
+            axi_narrow_out_req_o.aw.len         = axi_narrow_aw_queue_out.len;
+            axi_narrow_out_req_o.aw.size        = axi_narrow_aw_queue_out.size;
+            axi_narrow_out_req_o.aw.burst       = axi_narrow_aw_queue_out.burst;
+            axi_narrow_out_req_o.aw.lock        = axi_narrow_aw_queue_out.lock;
+            axi_narrow_out_req_o.aw.cache       = axi_narrow_aw_queue_out.cache;
+            axi_narrow_out_req_o.aw.prot        = axi_narrow_aw_queue_out.prot;
+            axi_narrow_out_req_o.aw.qos         = axi_narrow_aw_queue_out.qos;
+            axi_narrow_out_req_o.aw.region      = axi_narrow_aw_queue_out.region;
+            axi_narrow_out_req_o.aw.atop        = axi_narrow_aw_queue_out.atop;
+            axi_narrow_out_req_o.aw.user        = axi_narrow_aw_queue_out.user;
+            axi_narrow_meta_buf_rsp_in          = axi_narrow_out_rsp_i;
+            axi_narrow_meta_buf_rsp_in.aw_ready = narrow_aw_out_queue_ready;
+            user_aw                             = axi_narrow_out_req_o.aw.user;
+            user_aw.collective_mask             = '0;
+            user_aw.collective_op               = Unicast;
+            axi_narrow_out_req_o.aw.user        = user_aw;
+            user_w                              = axi_narrow_out_req_o.w.user;
+            user_w.collective_mask              = '0;
+            user_w.collective_op                = Unicast;
+            axi_narrow_out_req_o.w.user         = user_w;
+        }
+    } else :gen_narr_out {
+        always_comb {
+            axi_narrow_out_req_o                = axi_narrow_meta_buf_req_out;
+            axi_narrow_out_req_o.aw_valid       = narrow_aw_out_queue_valid;
+            axi_narrow_out_req_o.aw.id          = axi_narrow_aw_queue_out.id;
+            axi_narrow_out_req_o.aw.addr        = axi_narrow_aw_queue_out.addr;
+            axi_narrow_out_req_o.aw.len         = axi_narrow_aw_queue_out.len;
+            axi_narrow_out_req_o.aw.size        = axi_narrow_aw_queue_out.size;
+            axi_narrow_out_req_o.aw.burst       = axi_narrow_aw_queue_out.burst;
+            axi_narrow_out_req_o.aw.lock        = axi_narrow_aw_queue_out.lock;
+            axi_narrow_out_req_o.aw.cache       = axi_narrow_aw_queue_out.cache;
+            axi_narrow_out_req_o.aw.prot        = axi_narrow_aw_queue_out.prot;
+            axi_narrow_out_req_o.aw.qos         = axi_narrow_aw_queue_out.qos;
+            axi_narrow_out_req_o.aw.region      = axi_narrow_aw_queue_out.region;
+            axi_narrow_out_req_o.aw.atop        = axi_narrow_aw_queue_out.atop;
+            axi_narrow_out_req_o.aw.user        = axi_narrow_aw_queue_out.user;
+            axi_narrow_meta_buf_rsp_in          = axi_narrow_out_rsp_i;
+            axi_narrow_meta_buf_rsp_in.aw_ready = narrow_aw_out_queue_ready;
+        }
+    }
+
+    if en_wide_collective(CollectOpCfg) :gen_wide_tieoff {
+        var user_aw: user_wide_struct_t;
+        var user_w : user_wide_struct_t;
+        always_comb {
+            axi_wide_out_req_o                = axi_wide_meta_buf_req_out;
+            axi_wide_out_req_o.aw_valid       = wide_aw_out_queue_valid;
+            axi_wide_out_req_o.aw.id          = axi_wide_aw_queue_out.id;
+            axi_wide_out_req_o.aw.addr        = axi_wide_aw_queue_out.addr;
+            axi_wide_out_req_o.aw.len         = axi_wide_aw_queue_out.len;
+            axi_wide_out_req_o.aw.size        = axi_wide_aw_queue_out.size;
+            axi_wide_out_req_o.aw.burst       = axi_wide_aw_queue_out.burst;
+            axi_wide_out_req_o.aw.lock        = axi_wide_aw_queue_out.lock;
+            axi_wide_out_req_o.aw.cache       = axi_wide_aw_queue_out.cache;
+            axi_wide_out_req_o.aw.prot        = axi_wide_aw_queue_out.prot;
+            axi_wide_out_req_o.aw.qos         = axi_wide_aw_queue_out.qos;
+            axi_wide_out_req_o.aw.region      = axi_wide_aw_queue_out.region;
+            axi_wide_out_req_o.aw.atop        = axi_wide_aw_queue_out.atop;
+            axi_wide_out_req_o.aw.user        = axi_wide_aw_queue_out.user;
+            axi_wide_meta_buf_rsp_in          = axi_wide_out_rsp_i;
+            axi_wide_meta_buf_rsp_in.aw_ready = wide_aw_out_queue_ready;
+            user_aw                           = axi_wide_out_req_o.aw.user;
+            user_aw.collective_mask           = '0;
+            user_aw.collective_op             = Unicast;
+            axi_wide_out_req_o.aw.user        = user_aw;
+            user_w                            = axi_wide_out_req_o.w.user;
+            user_w.collective_mask            = '0;
+            user_w.collective_op              = Unicast;
+            axi_wide_out_req_o.w.user         = user_w;
+        }
+    } else :gen_wide_out {
+        always_comb {
+            axi_wide_out_req_o                = axi_wide_meta_buf_req_out;
+            axi_wide_out_req_o.aw_valid       = wide_aw_out_queue_valid;
+            axi_wide_out_req_o.aw.id          = axi_wide_aw_queue_out.id;
+            axi_wide_out_req_o.aw.addr        = axi_wide_aw_queue_out.addr;
+            axi_wide_out_req_o.aw.len         = axi_wide_aw_queue_out.len;
+            axi_wide_out_req_o.aw.size        = axi_wide_aw_queue_out.size;
+            axi_wide_out_req_o.aw.burst       = axi_wide_aw_queue_out.burst;
+            axi_wide_out_req_o.aw.lock        = axi_wide_aw_queue_out.lock;
+            axi_wide_out_req_o.aw.cache       = axi_wide_aw_queue_out.cache;
+            axi_wide_out_req_o.aw.prot        = axi_wide_aw_queue_out.prot;
+            axi_wide_out_req_o.aw.qos         = axi_wide_aw_queue_out.qos;
+            axi_wide_out_req_o.aw.region      = axi_wide_aw_queue_out.region;
+            axi_wide_out_req_o.aw.atop        = axi_wide_aw_queue_out.atop;
+            axi_wide_out_req_o.aw.user        = axi_wide_aw_queue_out.user;
+            axi_wide_meta_buf_rsp_in          = axi_wide_out_rsp_i;
+            axi_wide_meta_buf_rsp_in.aw_ready = wide_aw_out_queue_ready;
+        }
+    }
+
+    var axi_narrow_b_rob_out   : axi_narrow_b_chan_t;
+    var axi_narrow_b_rob_in    : axi_narrow_b_chan_t;
+    var narrow_aw_rob_req_out  : logic              ;
+    var narrow_aw_rob_idx_out  : rob_idx_t          ;
+    var narrow_aw_rob_valid_out: logic              ;
+    var narrow_aw_rob_ready_in : logic              ;
+    var narrow_aw_rob_valid_in : logic              ;
+    var narrow_aw_rob_ready_out: logic              ;
+    var narrow_b_rob_valid_in  : logic              ;
+    var narrow_b_rob_ready_out : logic              ;
+    var narrow_b_rob_valid_out : logic              ;
+    var narrow_b_rob_ready_in  : logic              ;
+    var axi_wide_b_rob_out     : axi_wide_b_chan_t  ;
+    var axi_wide_b_rob_in      : axi_wide_b_chan_t  ;
+    var wide_aw_rob_req_out    : logic              ;
+    var wide_aw_rob_idx_out    : rob_idx_t          ;
+    var wide_aw_rob_valid_out  : logic              ;
+    var wide_aw_rob_ready_in   : logic              ;
+    var wide_b_rob_valid_in    : logic              ;
+    var wide_b_rob_ready_out   : logic              ;
+    var wide_b_rob_valid_out   : logic              ;
+    var wide_b_rob_ready_in    : logic              ;
+
+    var axi_narrow_r_rob_out   : axi_narrow_r_chan_t;
+    var axi_narrow_r_rob_in    : axi_narrow_r_chan_t;
+    var narrow_ar_rob_req_out  : logic              ;
+    var narrow_ar_rob_idx_out  : rob_idx_t          ;
+    var narrow_ar_rob_valid_out: logic              ;
+    var narrow_ar_rob_ready_in : logic              ;
+    var narrow_r_rob_valid_in  : logic              ;
+    var narrow_r_rob_ready_out : logic              ;
+    var narrow_r_rob_valid_out : logic              ;
+    var narrow_r_rob_ready_in  : logic              ;
+    var axi_wide_r_rob_out     : axi_wide_r_chan_t  ;
+    var axi_wide_r_rob_in      : axi_wide_r_chan_t  ;
+    var wide_ar_rob_req_out    : logic              ;
+    var wide_ar_rob_idx_out    : rob_idx_t          ;
+    var wide_ar_rob_valid_out  : logic              ;
+    var wide_ar_rob_ready_in   : logic              ;
+    var wide_r_rob_valid_in    : logic              ;
+    var wide_r_rob_ready_out   : logic              ;
+    var wide_r_rob_valid_out   : logic              ;
+    var wide_r_rob_ready_in    : logic              ;
+
+    var narrow_b_rob_rob_req: logic    ;
+    var narrow_b_rob_last   : logic    ;
+    var narrow_b_rob_rob_idx: rob_idx_t;
+    assign narrow_b_rob_rob_req = floo_rsp_in.narrow_b.hdr.rob_req;
+    assign narrow_b_rob_rob_idx = floo_rsp_in.narrow_b.hdr.rob_idx;
+    assign narrow_b_rob_last    = floo_rsp_in.narrow_b.hdr.last;
+
+    if AtopSupport :gen_atop_support {
+        assign narrow_aw_rob_valid_in       = axi_narrow_aw_queue_valid_out
+            && (axi_narrow_aw_queue.atop == axi::axi_pkg::ATOP_NONE);
+        assign axi_narrow_aw_queue_ready_in = if (axi_narrow_aw_queue.atop == axi::axi_pkg::ATOP_NONE) ?
+            narrow_aw_rob_ready_out
+        :
+            narrow_aw_rob_ready_in
+        ;
+    } else :gen_no_atop_support {
+        assign narrow_aw_rob_valid_in       = axi_narrow_aw_queue_valid_out;
+        assign axi_narrow_aw_queue_ready_in = narrow_aw_rob_ready_in;
+    }
+
+    inst i_narrow_b_rob: floo_rob_wrapper #(
+        RoBType       : ChimneyCfgN.BRoBType    ,
+        RoBSize       : ChimneyCfgN.BRoBSize    ,
+        MaxRoTxnsPerId: ChimneyCfgN.MaxTxnsPerId,
+        OnlyMetaData  : 1'b1                    ,
+        ax_len_t      : axi::axi_pkg::len_t     ,
+        ax_id_t       : axi_narrow_in_id_t      ,
+        rsp_chan_t    : axi_narrow_b_chan_t     ,
+        rsp_meta_t    : axi_narrow_b_chan_t     ,
+        rob_idx_t     : rob_idx_t               ,
+        dest_t        : id_t                    ,
+        sram_cfg_t    : sram_cfg_t              ,
+    ) (
+        clk_i                                 ,
+        rst_ni                                ,
+        sram_cfg_i                            ,
+        ax_valid_i   : narrow_aw_rob_valid_in ,
+        ax_ready_o   : narrow_aw_rob_ready_out,
+        ax_len_i     : '0                     ,
+        ax_id_i      : axi_narrow_aw_queue.id ,
+        ax_dest_i    : id_out[NarrowAw]       ,
+        ax_valid_o   : narrow_aw_rob_valid_out,
+        ax_ready_i   : narrow_aw_rob_ready_in ,
+        ax_rob_req_o : narrow_aw_rob_req_out  ,
+        ax_rob_idx_o : narrow_aw_rob_idx_out  ,
+        rsp_valid_i  : narrow_b_rob_valid_in  ,
+        rsp_ready_o  : narrow_b_rob_ready_out ,
+        rsp_i        : axi_narrow_b_rob_in    ,
+        rsp_rob_req_i: narrow_b_rob_rob_req   ,
+        rsp_rob_idx_i: narrow_b_rob_rob_idx   ,
+        rsp_last_i   : narrow_b_rob_last      ,
+        rsp_valid_o  : narrow_b_rob_valid_out ,
+        rsp_ready_i  : narrow_b_rob_ready_in  ,
+        rsp_o        : axi_narrow_b_rob_out   ,
+    );
+
+    var wide_b_rob_rob_req: logic    ;
+    var wide_b_rob_last   : logic    ;
+    var wide_b_rob_rob_idx: rob_idx_t;
+    assign wide_b_rob_rob_req = floo_rsp_in.wide_b.hdr.rob_req;
+    assign wide_b_rob_rob_idx = floo_rsp_in.wide_b.hdr.rob_idx;
+    assign wide_b_rob_last    = floo_rsp_in.wide_b.hdr.last;
+
+    inst i_wide_b_rob: floo_rob_wrapper #(
+        RoBType       : ChimneyCfgW.BRoBType    ,
+        RoBSize       : ChimneyCfgW.BRoBSize    ,
+        MaxRoTxnsPerId: ChimneyCfgW.MaxTxnsPerId,
+        OnlyMetaData  : 1'b1                    ,
+        ax_len_t      : axi::axi_pkg::len_t     ,
+        ax_id_t       : axi_wide_in_id_t        ,
+        rsp_chan_t    : axi_wide_b_chan_t       ,
+        rsp_meta_t    : axi_wide_b_chan_t       ,
+        rob_idx_t     : rob_idx_t               ,
+        dest_t        : id_t                    ,
+        sram_cfg_t    : sram_cfg_t              ,
+    ) (
+        clk_i                                     ,
+        rst_ni                                    ,
+        sram_cfg_i                                ,
+        ax_valid_i   : axi_wide_aw_queue_valid_out,
+        ax_ready_o   : axi_wide_aw_queue_ready_in ,
+        ax_len_i     : '0                         ,
+        ax_id_i      : axi_wide_aw_queue.id       ,
+        ax_dest_i    : id_out[WideAw]             ,
+        ax_valid_o   : wide_aw_rob_valid_out      ,
+        ax_ready_i   : wide_aw_rob_ready_in       ,
+        ax_rob_req_o : wide_aw_rob_req_out        ,
+        ax_rob_idx_o : wide_aw_rob_idx_out        ,
+        rsp_valid_i  : wide_b_rob_valid_in        ,
+        rsp_ready_o  : wide_b_rob_ready_out       ,
+        rsp_i        : axi_wide_b_rob_in          ,
+        rsp_rob_req_i: wide_b_rob_rob_req         ,
+        rsp_rob_idx_i: wide_b_rob_rob_idx         ,
+        rsp_last_i   : wide_b_rob_last            ,
+        rsp_valid_o  : wide_b_rob_valid_out       ,
+        rsp_ready_i  : wide_b_rob_ready_in        ,
+        rsp_o        : axi_wide_b_rob_out         ,
+    );
+
+    struct narrow_r_rob_meta_t {
+        id  : axi_narrow_in_id_t  ,
+        user: axi_narrow_user_t   ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+    }
+
+    struct wide_r_rob_meta_t {
+        id  : axi_wide_in_id_t    ,
+        user: axi_wide_user_t     ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+    }
+
+    var narrow_r_rob_rob_req: logic    ;
+    var narrow_r_rob_last   : logic    ;
+    var narrow_r_rob_rob_idx: rob_idx_t;
+    assign narrow_r_rob_rob_req = floo_rsp_in.narrow_r.hdr.rob_req;
+    assign narrow_r_rob_rob_idx = floo_rsp_in.narrow_r.hdr.rob_idx;
+    assign narrow_r_rob_last    = floo_rsp_in.narrow_r.payload.last;
+
+    inst i_narrow_r_rob: floo_rob_wrapper #(
+        RoBType       : ChimneyCfgN.RRoBType    ,
+        RoBSize       : ChimneyCfgN.RRoBSize    ,
+        MaxRoTxnsPerId: ChimneyCfgN.MaxTxnsPerId,
+        OnlyMetaData  : 1'b0                    ,
+        ax_len_t      : axi::axi_pkg::len_t     ,
+        ax_id_t       : axi_narrow_in_id_t      ,
+        rsp_chan_t    : axi_narrow_r_chan_t     ,
+        rsp_data_t    : axi_narrow_data_t       ,
+        rsp_meta_t    : narrow_r_rob_meta_t     ,
+        rob_idx_t     : rob_idx_t               ,
+        dest_t        : id_t                    ,
+        sram_cfg_t    : sram_cfg_t              ,
+    ) (
+        clk_i                                       ,
+        rst_ni                                      ,
+        sram_cfg_i                                  ,
+        ax_valid_i   : axi_narrow_ar_queue_valid_out,
+        ax_ready_o   : axi_narrow_ar_queue_ready_in ,
+        ax_len_i     : axi_narrow_ar_queue.len      ,
+        ax_id_i      : axi_narrow_ar_queue.id       ,
+        ax_dest_i    : id_out[NarrowAr]             ,
+        ax_valid_o   : narrow_ar_rob_valid_out      ,
+        ax_ready_i   : narrow_ar_rob_ready_in       ,
+        ax_rob_req_o : narrow_ar_rob_req_out        ,
+        ax_rob_idx_o : narrow_ar_rob_idx_out        ,
+        rsp_valid_i  : narrow_r_rob_valid_in        ,
+        rsp_ready_o  : narrow_r_rob_ready_out       ,
+        rsp_i        : axi_narrow_r_rob_in          ,
+        rsp_rob_req_i: narrow_r_rob_rob_req         ,
+        rsp_rob_idx_i: narrow_r_rob_rob_idx         ,
+        rsp_last_i   : narrow_r_rob_last            ,
+        rsp_valid_o  : narrow_r_rob_valid_out       ,
+        rsp_ready_i  : narrow_r_rob_ready_in        ,
+        rsp_o        : axi_narrow_r_rob_out         ,
+    );
+
+    var wide_r_rob_rob_req: logic    ;
+    var wide_r_rob_last   : logic    ;
+    var wide_r_rob_rob_idx: rob_idx_t;
+    assign wide_r_rob_rob_req = if (!EnDecoupledRW) ?
+        floo_wide_in_q.wide_r.hdr.rob_req
+    :
+        floo_wide_in_rd_q.wide_r.hdr.rob_req
+    ;
+    assign wide_r_rob_rob_idx = if (!EnDecoupledRW) ?
+        floo_wide_in_q.wide_r.hdr.rob_idx
+    :
+        floo_wide_in_rd_q.wide_r.hdr.rob_idx
+    ;
+    assign wide_r_rob_last    = if (!EnDecoupledRW) ?
+        floo_wide_in_q.wide_r.payload.last
+    :
+        floo_wide_in_rd_q.wide_r.payload.last
+    ;
+
+    inst i_wide_r_rob: floo_rob_wrapper #(
+        RoBType       : ChimneyCfgW.RRoBType    ,
+        RoBSize       : ChimneyCfgW.RRoBSize    ,
+        MaxRoTxnsPerId: ChimneyCfgW.MaxTxnsPerId,
+        OnlyMetaData  : 1'b0                    ,
+        ax_len_t      : axi::axi_pkg::len_t     ,
+        ax_id_t       : axi_wide_in_id_t        ,
+        rsp_chan_t    : axi_wide_r_chan_t       ,
+        rsp_data_t    : axi_wide_data_t         ,
+        rsp_meta_t    : wide_r_rob_meta_t       ,
+        rob_idx_t     : rob_idx_t               ,
+        dest_t        : id_t                    ,
+        sram_cfg_t    : sram_cfg_t              ,
+    ) (
+        clk_i                                     ,
+        rst_ni                                    ,
+        sram_cfg_i                                ,
+        ax_valid_i   : axi_wide_ar_queue_valid_out,
+        ax_ready_o   : axi_wide_ar_queue_ready_in ,
+        ax_len_i     : axi_wide_ar_queue.len      ,
+        ax_id_i      : axi_wide_ar_queue.id       ,
+        ax_dest_i    : id_out[WideAr]             ,
+        ax_valid_o   : wide_ar_rob_valid_out      ,
+        ax_ready_i   : wide_ar_rob_ready_in       ,
+        ax_rob_req_o : wide_ar_rob_req_out        ,
+        ax_rob_idx_o : wide_ar_rob_idx_out        ,
+        rsp_valid_i  : wide_r_rob_valid_in        ,
+        rsp_ready_o  : wide_r_rob_ready_out       ,
+        rsp_i        : axi_wide_r_rob_in          ,
+        rsp_rob_req_i: wide_r_rob_rob_req         ,
+        rsp_rob_idx_i: wide_r_rob_rob_idx         ,
+        rsp_last_i   : wide_r_rob_last            ,
+        rsp_valid_o  : wide_r_rob_valid_out       ,
+        rsp_ready_i  : wide_r_rob_ready_in        ,
+        rsp_o        : axi_wide_r_rob_out         ,
+    );
+
+    var axi_req_addr  : axi_addr_t <NumNWAxiChannels>;
+    var axi_req_user  : user_mask_t<NumNWAxiChannels>;
+    var axi_rsp_src_id: id_t       <NumNWAxiChannels>;
+    var x_mask_sel    : mask_sel_t <NumNWAxiChannels>;
+    var y_mask_sel    : mask_sel_t <NumNWAxiChannels>;
+
+    var red_coll_operation         : collect_op_t<NumNWAxiChannels>;
+    var red_narrow_coll_operation_q: collect_op_t                  ;
+    var red_wide_coll_operation_q  : collect_op_t                  ;
+
+    assign axi_req_addr[NarrowAw] = axi_narrow_aw_queue.addr;
+    assign axi_req_addr[NarrowAr] = axi_narrow_ar_queue.addr;
+    assign axi_req_addr[WideAw]   = axi_wide_aw_queue.addr;
+    assign axi_req_addr[WideAr]   = axi_wide_ar_queue.addr;
+
+    assign axi_rsp_src_id[NarrowB] = narrow_aw_buf_hdr_out.hdr.src_id;
+    assign axi_rsp_src_id[NarrowR] = narrow_ar_buf_hdr_out.hdr.src_id;
+    assign axi_rsp_src_id[WideB]   = wide_aw_buf_hdr_out.hdr.src_id;
+    assign axi_rsp_src_id[WideR]   = wide_ar_buf_hdr_out.hdr.src_id;
+
+    assign axi_req_user[NarrowAw] = axi_narrow_mask_queue;
+    assign axi_req_user[NarrowAr] = '0;
+    assign axi_req_user[WideAw]   = axi_wide_mask_queue;
+    assign axi_req_user[WideAr]   = '0;
+
+    for ch in 0..NumNWAxiChannels :gen_route {
+        const Ch: nw_ch_e = ch as nw_ch_e;
+        if Ch == NarrowAw || Ch == NarrowAr || Ch == WideAw || Ch == WideAr :gen_req_route {
+            var axi_req_valid: logic;
+            assign axi_req_valid = if (Ch == NarrowAw) ?
+                axi_narrow_aw_queue_valid_out
+            : if (Ch == NarrowAr) ?
+                axi_narrow_ar_queue_valid_out
+            : if (Ch == WideAw) ?
+                axi_wide_aw_queue_valid_out
+            : if (Ch == WideAr) ?
+                axi_wide_ar_queue_valid_out
+            :
+                1'b0
+            ;
+
+            inst i_floo_id_translation: floo_id_translation #(
+                RouteCfg   : RouteCfg  ,
+                Sam        : Sam       ,
+                sam_idx_t  : sam_idx_t ,
+                id_t       : id_t      ,
+                addr_t     : axi_addr_t,
+                addr_rule_t: sam_rule_t,
+                mask_sel_t : mask_sel_t,
+            ) (
+                clk_i                          ,
+                rst_ni                         ,
+                valid_i      : axi_req_valid   ,
+                addr_i       : axi_req_addr[ch],
+                id_o         : id_out[ch]      ,
+                mask_addr_x_o: x_mask_sel[ch]  ,
+                mask_addr_y_o: y_mask_sel[ch]  ,
+            );
+        } else if (Ch == NarrowB || Ch == NarrowR || Ch == WideB || Ch == WideR) :gen_rsp_route {
+            assign id_out[ch] = axi_rsp_src_id[ch];
+        } else if Ch == NarrowW :gen_w_narrow_route {
+            assign id_out[ch] = narrow_aw_id_q;
+        } else if Ch == WideW :gen_w_wode_route {
+            assign id_out[ch] = wide_aw_id_q;
+        }
+
+        if RouteCfg.RouteAlgo == floo_pkg::route_algo_e::SourceRouting :gen_dst_srcroute {
+            assign dst_id[ch] = route_table_i[id_out[ch]];
+        } else :gen_no_dst_srcroute {
+            assign dst_id[ch] = id_out[ch];
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            narrow_aw_id_q = '0;
+        } else if axi_narrow_aw_queue_valid_out && axi_narrow_aw_queue_ready_in {
+            narrow_aw_id_q = id_out[NarrowAw];
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            wide_aw_id_q = '0;
+        } else if axi_wide_aw_queue_valid_out && axi_wide_aw_queue_ready_in {
+            wide_aw_id_q = id_out[WideAw];
+        }
+    }
+
+    if en_collective(CollectOpCfg) :gen_mask_collective {
+        const AddrWidth  : u32                          = $bits(axi_addr_t);
+        var   x_addr_mask: axi_addr_t<NumNWAxiChannels>;
+        var   y_addr_mask: axi_addr_t<NumNWAxiChannels>;
+
+        for ch in 0..NumNWAxiChannels :gen_id_mask {
+            const Ch: nw_ch_e = ch as nw_ch_e;
+            if (en_narrow_collective(CollectOpCfg) && Ch == NarrowAw)
+                || (en_wide_collective(CollectOpCfg) && Ch == WideAw) :gen_req_id_mask {
+                if RouteCfg.UseIdTable && floo_pkg::is_dor_algo(RouteCfg.RouteAlgo) :gen_collecttive_idtable {
+                    assign x_addr_mask[ch]     = (({1'b1 repeat AddrWidth} >> (AddrWidth - x_mask_sel[ch].len))
+                        << x_mask_sel[ch].offset);
+                    assign y_addr_mask[ch]     = (({1'b1 repeat AddrWidth} >> (AddrWidth - y_mask_sel[ch].len))
+                        << y_mask_sel[ch].offset);
+                    assign mask_id[ch].x       = (axi_req_user[ch] & x_addr_mask[ch]) >> x_mask_sel[ch].offset;
+                    assign mask_id[ch].y       = (axi_req_user[ch] & y_addr_mask[ch]) >> y_mask_sel[ch].offset;
+                    assign mask_id[ch].port_id = '0;
+                } else if floo_pkg::is_dor_algo(RouteCfg.RouteAlgo) :gen_collective_noidtable {
+                    assign mask_id[ch].x       = axi_req_user[ch][RouteCfg.XYAddrOffsetX+:$bits(id_out[ch].x)];
+                    assign mask_id[ch].y       = axi_req_user[ch][RouteCfg.XYAddrOffsetY+:$bits(id_out[ch].y)];
+                    assign mask_id[ch].port_id = '0;
+                } else :gen_collective_nosupported {
+                    assign mask_id[ch] = '0;
+                }
+            } else :gen_no_collective_mask {
+                assign mask_id[ch] = '0;
+            }
+        }
+
+        assign collective_mask[NarrowAw] = mask_id[NarrowAw];
+        assign collective_mask[NarrowAr] = '0;
+        assign collective_mask[WideAw]   = mask_id[WideAw];
+        assign collective_mask[WideAr]   = '0;
+        assign collective_mask[NarrowW]  = narrow_aw_mask_q;
+        assign collective_mask[WideW]    = wide_aw_mask_q;
+
+        assign collective_mask[NarrowR] = narrow_ar_buf_hdr_out.hdr.collective_mask;
+        assign collective_mask[NarrowB] = narrow_aw_buf_hdr_out.hdr.collective_mask;
+        assign collective_mask[WideR]   = wide_ar_buf_hdr_out.hdr.collective_mask;
+        assign collective_mask[WideB]   = wide_aw_buf_hdr_out.hdr.collective_mask;
+
+        always_ff (clk_i, rst_ni) {
+            if_reset {
+                narrow_aw_mask_q = '0;
+            } else if axi_narrow_aw_queue_valid_out && axi_narrow_aw_queue_ready_in {
+                narrow_aw_mask_q = collective_mask[NarrowAw];
+            }
+        }
+
+        always_ff (clk_i, rst_ni) {
+            if_reset {
+                wide_aw_mask_q = '0;
+            } else if axi_wide_aw_queue_valid_out && axi_wide_aw_queue_ready_in {
+                wide_aw_mask_q = collective_mask[WideAw];
+            }
+        }
+    } else :gen_no_collective_mask {
+        assign collective_mask = '0;
+    }
+
+    assign red_coll_operation[NarrowAw] = axi_narrow_red_op_queue;
+    assign red_coll_operation[NarrowAr] = '0;
+    assign red_coll_operation[WideAw]   = axi_wide_red_op_queue;
+    assign red_coll_operation[WideAr]   = '0;
+    assign red_coll_operation[NarrowW]  = red_narrow_coll_operation_q;
+    assign red_coll_operation[WideW]    = red_wide_coll_operation_q;
+    assign red_coll_operation[NarrowR]  = '0;
+    assign red_coll_operation[NarrowB]  = '0;
+    assign red_coll_operation[WideR]    = '0;
+    assign red_coll_operation[WideB]    = '0;
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            red_narrow_coll_operation_q = '0;
+        } else if axi_narrow_aw_queue_valid_out && axi_narrow_aw_queue_ready_in {
+            red_narrow_coll_operation_q = axi_narrow_red_op_queue;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            red_wide_coll_operation_q = '0;
+        } else if axi_wide_aw_queue_valid_out && axi_wide_aw_queue_ready_in {
+            red_wide_coll_operation_q = axi_wide_red_op_queue;
+        }
+    }
+
+    always_comb {
+        floo_narrow_aw                     = '0;
+        floo_narrow_aw.hdr.rob_req         = narrow_aw_rob_req_out;
+        floo_narrow_aw.hdr.rob_idx         = narrow_aw_rob_idx_out as rob_idx_t;
+        floo_narrow_aw.hdr.dst_id          = dst_id[NarrowAw];
+        floo_narrow_aw.hdr.collective_mask = if (red_coll_operation[NarrowAw] == Unicast) ?
+            '0
+        :
+            collective_mask[NarrowAw]
+        ;
+        floo_narrow_aw.hdr.src_id          = id_i;
+        floo_narrow_aw.hdr.last            = 1'b0;
+        floo_narrow_aw.hdr.axi_ch          = NarrowAw;
+        floo_narrow_aw.hdr.atop            = axi_narrow_aw_queue.atop != axi::axi_pkg::ATOP_NONE;
+        floo_narrow_aw.payload             = axi_narrow_aw_queue;
+        floo_narrow_aw.hdr.collective_op   = red_coll_operation[NarrowAw];
+
+        if en_narrow_reduction(CollectOpCfg) && is_reduction_op(red_coll_operation[NarrowAw]) {
+            floo_narrow_aw.hdr.collective_op = if is_seq_reduction_op(red_coll_operation[NarrowAw]) ? SeqAW : SelectAW;
+        }
+    }
+
+    always_comb {
+        floo_narrow_w                     = '0;
+        floo_narrow_w.hdr.rob_req         = narrow_aw_rob_req_out;
+        floo_narrow_w.hdr.rob_idx         = narrow_aw_rob_idx_out as rob_idx_t;
+        floo_narrow_w.hdr.dst_id          = dst_id[NarrowW];
+        floo_narrow_w.hdr.collective_mask = if (red_coll_operation[NarrowW] == Unicast) ? '0 : collective_mask[NarrowW];
+        floo_narrow_w.hdr.src_id          = id_i;
+        floo_narrow_w.hdr.last            = axi_narrow_req_in.w.last;
+        floo_narrow_w.hdr.axi_ch          = NarrowW;
+        floo_narrow_w.payload             = axi_narrow_req_in.w;
+        floo_narrow_w.hdr.collective_op   = red_coll_operation[NarrowW];
+    }
+
+    always_comb {
+        floo_narrow_ar                     = '0;
+        floo_narrow_ar.hdr.rob_req         = narrow_ar_rob_req_out;
+        floo_narrow_ar.hdr.rob_idx         = narrow_ar_rob_idx_out as rob_idx_t;
+        floo_narrow_ar.hdr.dst_id          = dst_id[NarrowAr];
+        floo_narrow_ar.hdr.collective_mask = collective_mask[NarrowAr];
+        floo_narrow_ar.hdr.src_id          = id_i;
+        floo_narrow_ar.hdr.last            = 1'b1;
+        floo_narrow_ar.hdr.axi_ch          = NarrowAr;
+        floo_narrow_ar.payload             = axi_narrow_ar_queue;
+        floo_narrow_ar.hdr.collective_op   = '0;
+    }
+
+    always_comb {
+        floo_narrow_b                     = '0;
+        floo_narrow_b.hdr.rob_req         = narrow_aw_buf_hdr_out.hdr.rob_req;
+        floo_narrow_b.hdr.rob_idx         = narrow_aw_buf_hdr_out.hdr.rob_idx as rob_idx_t;
+        floo_narrow_b.hdr.dst_id          = dst_id[NarrowB];
+        floo_narrow_b.hdr.collective_mask = collective_mask[NarrowB];
+        floo_narrow_b.hdr.src_id          = id_i;
+        floo_narrow_b.hdr.last            = 1'b1;
+        floo_narrow_b.hdr.axi_ch          = NarrowB;
+        floo_narrow_b.hdr.atop            = narrow_aw_buf_hdr_out.hdr.atop;
+        floo_narrow_b.payload             = axi_narrow_meta_buf_rsp_out.b;
+        floo_narrow_b.payload.id          = narrow_aw_buf_hdr_out.id;
+        floo_narrow_b.hdr.collective_op   = '0;
+        if en_narrow_collective(CollectOpCfg) {
+            if is_multicast_op(narrow_aw_buf_hdr_out.hdr.collective_op) {
+                floo_narrow_b.hdr.collective_op = CollectB;
+            } else if is_reduction_op(narrow_aw_buf_hdr_out.hdr.collective_op) {
+                floo_narrow_b.hdr.collective_op = Multicast;
+            }
+        }
+    }
+
+    always_comb {
+        floo_narrow_r                     = '0;
+        floo_narrow_r.hdr.rob_req         = narrow_ar_buf_hdr_out.hdr.rob_req;
+        floo_narrow_r.hdr.rob_idx         = narrow_ar_buf_hdr_out.hdr.rob_idx as rob_idx_t;
+        floo_narrow_r.hdr.dst_id          = dst_id[NarrowR];
+        floo_narrow_r.hdr.collective_mask = collective_mask[NarrowR];
+        floo_narrow_r.hdr.src_id          = id_i;
+        floo_narrow_r.hdr.axi_ch          = NarrowR;
+        floo_narrow_r.hdr.last            = 1'b1;
+        floo_narrow_r.hdr.atop            = narrow_ar_buf_hdr_out.hdr.atop;
+        floo_narrow_r.payload             = axi_narrow_meta_buf_rsp_out.r;
+        floo_narrow_r.payload.id          = narrow_ar_buf_hdr_out.id;
+        floo_narrow_r.hdr.collective_op   = '0;
+    }
+
+    always_comb {
+        floo_wide_aw                     = '0;
+        floo_wide_aw.hdr.rob_req         = wide_aw_rob_req_out;
+        floo_wide_aw.hdr.rob_idx         = wide_aw_rob_idx_out as rob_idx_t;
+        floo_wide_aw.hdr.dst_id          = dst_id[WideAw];
+        floo_wide_aw.hdr.collective_mask = if (red_coll_operation[WideAw] == Unicast) ? '0 : collective_mask[WideAw];
+        floo_wide_aw.hdr.src_id          = id_i;
+        floo_wide_aw.hdr.last            = 1'b0;
+        floo_wide_aw.hdr.axi_ch          = WideAw;
+        floo_wide_aw.payload             = axi_wide_aw_queue;
+        floo_wide_aw.hdr.collective_op   = red_coll_operation[WideAw];
+
+        if en_wide_reduction(CollectOpCfg) {
+            if is_reduction_op(red_coll_operation[WideAw]) {
+                floo_wide_aw.hdr.collective_op = if is_seq_reduction_op(red_coll_operation[WideAw]) ? SeqAW : SelectAW;
+            }
+        }
+    }
+
+    always_comb {
+        floo_wide_w                     = '0;
+        floo_wide_w.hdr.rob_req         = wide_aw_rob_req_out;
+        floo_wide_w.hdr.rob_idx         = wide_aw_rob_idx_out as rob_idx_t;
+        floo_wide_w.hdr.dst_id          = dst_id[WideW];
+        floo_wide_w.hdr.collective_mask = if (red_coll_operation[WideW] == Unicast) ? '0 : collective_mask[WideW];
+        floo_wide_w.hdr.src_id          = id_i;
+        floo_wide_w.hdr.last            = axi_wide_req_in.w.last;
+        floo_wide_w.hdr.axi_ch          = WideW;
+        floo_wide_w.payload             = axi_wide_req_in.w;
+        floo_wide_w.hdr.collective_op   = red_coll_operation[WideW];
+    }
+
+    always_comb {
+        floo_wide_ar                     = '0;
+        floo_wide_ar.hdr.rob_req         = wide_ar_rob_req_out;
+        floo_wide_ar.hdr.rob_idx         = wide_ar_rob_idx_out as rob_idx_t;
+        floo_wide_ar.hdr.dst_id          = dst_id[WideAr];
+        floo_wide_ar.hdr.collective_mask = collective_mask[WideAr];
+        floo_wide_ar.hdr.src_id          = id_i;
+        floo_wide_ar.hdr.last            = 1'b1;
+        floo_wide_ar.hdr.axi_ch          = WideAr;
+        floo_wide_ar.payload             = axi_wide_ar_queue;
+        floo_wide_ar.hdr.collective_op   = '0;
+    }
+
+    always_comb {
+        floo_wide_b                     = '0;
+        floo_wide_b.hdr.rob_req         = wide_aw_buf_hdr_out.hdr.rob_req;
+        floo_wide_b.hdr.rob_idx         = wide_aw_buf_hdr_out.hdr.rob_idx as rob_idx_t;
+        floo_wide_b.hdr.dst_id          = dst_id[WideB];
+        floo_wide_b.hdr.collective_mask = collective_mask[WideB];
+        floo_wide_b.hdr.src_id          = id_i;
+        floo_wide_b.hdr.last            = 1'b1;
+        floo_wide_b.hdr.axi_ch          = WideB;
+        floo_wide_b.payload             = axi_wide_meta_buf_rsp_out.b;
+        floo_wide_b.payload.id          = wide_aw_buf_hdr_out.id;
+        floo_wide_b.hdr.collective_op   = Unicast;
+        if en_wide_collective(CollectOpCfg) {
+            if is_multicast_op(wide_aw_buf_hdr_out.hdr.collective_op) {
+                floo_wide_b.hdr.collective_op = CollectB;
+            } else if is_reduction_op(wide_aw_buf_hdr_out.hdr.collective_op) {
+                floo_wide_b.hdr.collective_op = Multicast;
+            }
+        }
+    }
+
+    always_comb {
+        floo_wide_r                     = '0;
+        floo_wide_r.hdr.rob_req         = wide_ar_buf_hdr_out.hdr.rob_req;
+        floo_wide_r.hdr.rob_idx         = wide_ar_buf_hdr_out.hdr.rob_idx as rob_idx_t;
+        floo_wide_r.hdr.dst_id          = dst_id[WideR];
+        floo_wide_r.hdr.collective_mask = collective_mask[WideR];
+        floo_wide_r.hdr.src_id          = id_i;
+        floo_wide_r.hdr.axi_ch          = WideR;
+        floo_wide_r.hdr.last            = 1'b1;
+        floo_wide_r.payload             = axi_wide_meta_buf_rsp_out.r;
+        floo_wide_r.payload.id          = wide_ar_buf_hdr_out.id;
+        floo_wide_r.hdr.collective_op   = '0;
+    }
+
+    always_comb {
+        narrow_aw_w_sel_d = narrow_aw_w_sel_q;
+        wide_aw_w_sel_d   = wide_aw_w_sel_q;
+        if axi_narrow_aw_queue_valid_out && axi_narrow_aw_queue_ready_in {
+            narrow_aw_w_sel_d = aw_w_sel_e::SelW;
+        }
+        if axi_narrow_req_in.w_valid && axi_narrow_rsp_out.w_ready && axi_narrow_req_in.w.last {
+            narrow_aw_w_sel_d = aw_w_sel_e::SelAw;
+        }
+        if axi_wide_aw_queue_valid_out && axi_wide_aw_queue_ready_in {
+            wide_aw_w_sel_d = aw_w_sel_e::SelW;
+        }
+        if axi_wide_req_in.w_valid && axi_wide_rsp_out.w_ready && axi_wide_req_in.w.last {
+            wide_aw_w_sel_d = aw_w_sel_e::SelAw;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            narrow_aw_w_sel_q = aw_w_sel_e::SelAw;
+        } else {
+            narrow_aw_w_sel_q = narrow_aw_w_sel_d;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            wide_aw_w_sel_q = aw_w_sel_e::SelAw;
+        } else {
+            wide_aw_w_sel_q = wide_aw_w_sel_d;
+        }
+    }
+
+    assign floo_req_arb_req_in[NarrowW]  = (narrow_aw_w_sel_q == aw_w_sel_e::SelAw)
+        && (narrow_aw_rob_valid_out
+            || ((axi_narrow_aw_queue.atop != axi::axi_pkg::ATOP_NONE) && axi_narrow_aw_queue_valid_out))
+        || (narrow_aw_w_sel_q == aw_w_sel_e::SelW) && axi_narrow_req_in.w_valid;
+    assign floo_req_arb_req_in[NarrowAw] = 1'b0;
+    assign floo_req_arb_req_in[NarrowAr] = narrow_ar_rob_valid_out;
+    assign floo_req_arb_req_in[WideAr]   = wide_ar_rob_valid_out;
+    assign floo_rsp_arb_req_in[0]        = axi_narrow_meta_buf_rsp_out.b_valid;
+    assign floo_rsp_arb_req_in[1]        = axi_narrow_meta_buf_rsp_out.r_valid;
+    assign floo_rsp_arb_req_in[2]        = axi_wide_meta_buf_rsp_out.b_valid;
+    assign floo_wide_arb_req_in[1]       = (wide_aw_w_sel_q == aw_w_sel_e::SelAw) && wide_aw_rob_valid_out
+        || (wide_aw_w_sel_q == aw_w_sel_e::SelW) && axi_wide_req_in.w_valid;
+    assign floo_wide_arb_req_in[0]       = 1'b0;
+    assign floo_wide_arb_req_in[2]       = axi_wide_meta_buf_rsp_out.r_valid;
+
+    assign narrow_aw_rob_ready_in     = floo_req_arb_gnt_out[NarrowW] && (narrow_aw_w_sel_q == aw_w_sel_e::SelAw);
+    assign axi_narrow_rsp_out.w_ready = floo_req_arb_gnt_out[NarrowW] && (narrow_aw_w_sel_q == aw_w_sel_e::SelW);
+    assign narrow_ar_rob_ready_in     = floo_req_arb_gnt_out[NarrowAr];
+    assign wide_aw_rob_ready_in       = floo_wide_arb_gnt_out[1] && (wide_aw_w_sel_q == aw_w_sel_e::SelAw);
+    assign axi_wide_rsp_out.w_ready   = floo_wide_arb_gnt_out[1] && (wide_aw_w_sel_q == aw_w_sel_e::SelW);
+    assign wide_ar_rob_ready_in       = floo_req_arb_gnt_out[WideAr];
+
+    assign floo_req_arb_in[NarrowAw]           = '0;
+    assign floo_req_arb_in[NarrowW]            = if (narrow_aw_w_sel_q == aw_w_sel_e::SelAw) ?
+        floo_narrow_aw
+    :
+        floo_narrow_w
+    ;
+    assign floo_req_arb_in[NarrowAr].narrow_ar = floo_narrow_ar;
+    assign floo_req_arb_in[WideAr].wide_ar     = floo_wide_ar;
+    assign floo_rsp_arb_in[0].narrow_b         = floo_narrow_b;
+    assign floo_rsp_arb_in[1].narrow_r         = floo_narrow_r;
+    assign floo_rsp_arb_in[2].wide_b           = floo_wide_b;
+    assign floo_wide_arb_in[0]                 = '0;
+    assign floo_wide_arb_in[1]                 = if (wide_aw_w_sel_q == aw_w_sel_e::SelAw) ? floo_wide_aw : floo_wide_w;
+    assign floo_wide_arb_in[2].wide_r          = floo_wide_r;
+
+    var floo_req_arb_data : floo_req_generic_flit_t;
+    var floo_req_arb_valid: logic                  ;
+    var floo_req_arb_ready: logic                  ;
+
+    inst i_req_wormhole_arbiter: floo_wormhole_arbiter #(
+        NumRoutes: 4                      ,
+        flit_t   : floo_req_generic_flit_t,
+    ) (
+        clk_i                        ,
+        rst_ni                       ,
+        valid_i: floo_req_arb_req_in ,
+        data_i : floo_req_arb_in     ,
+        ready_o: floo_req_arb_gnt_out,
+        data_o : floo_req_arb_data   ,
+        ready_i: floo_req_arb_ready  ,
+        valid_o: floo_req_arb_valid  ,
+    );
+
+    inst i_req_out_cut: common_cells::cc_spill_register #(
+        data_t: floo_req_chan_t    ,
+        Bypass: !ChimneyCfgN.CutOup,
+    ) (
+        clk_i                                        ,
+        rst_ni                                       ,
+        clr_i  : 1'b0                                ,
+        valid_i: floo_req_arb_valid                  ,
+        ready_o: floo_req_arb_ready                  ,
+        data_i : floo_req_arb_data as floo_req_chan_t,
+        valid_o: floo_req_o.valid                    ,
+        ready_i: floo_req_i.ready                    ,
+        data_o : floo_req_o.req                      ,
+    );
+
+    var floo_rsp_arb_data : floo_rsp_generic_flit_t;
+    var floo_rsp_arb_valid: logic                  ;
+    var floo_rsp_arb_ready: logic                  ;
+
+    inst i_rsp_wormhole_arbiter: floo_wormhole_arbiter #(
+        NumRoutes: 3                      ,
+        flit_t   : floo_rsp_generic_flit_t,
+    ) (
+        clk_i                        ,
+        rst_ni                       ,
+        valid_i: floo_rsp_arb_req_in ,
+        data_i : floo_rsp_arb_in     ,
+        ready_o: floo_rsp_arb_gnt_out,
+        data_o : floo_rsp_arb_data   ,
+        ready_i: floo_rsp_arb_ready  ,
+        valid_o: floo_rsp_arb_valid  ,
+    );
+
+    inst i_rsp_out_cut: common_cells::cc_spill_register #(
+        data_t: floo_rsp_chan_t    ,
+        Bypass: !ChimneyCfgN.CutOup,
+    ) (
+        clk_i                                        ,
+        rst_ni                                       ,
+        clr_i  : 1'b0                                ,
+        valid_i: floo_rsp_arb_valid                  ,
+        ready_o: floo_rsp_arb_ready                  ,
+        data_i : floo_rsp_arb_data as floo_rsp_chan_t,
+        valid_o: floo_rsp_o.valid                    ,
+        ready_i: floo_rsp_i.ready                    ,
+        data_o : floo_rsp_o.rsp                      ,
+    );
+
+    if VcImpl == floo_pkg::vc_impl_e::VcCredit :gen_credit_tie {
+        assign floo_req_o.credit = '0;
+        assign floo_rsp_o.credit = '0;
+    }
+
+    if NumWidePhysChannels == 1 :gen_wide_out_wrmh {
+        var floo_wide_arb_data : floo_wide_generic_flit_t;
+        var floo_wide_arb_valid: logic                   ;
+        var floo_wide_arb_ready: logic                   ;
+
+        inst i_wide_wormhole_arbiter: floo_wormhole_arbiter #(
+            NumRoutes: 3                       ,
+            flit_t   : floo_wide_generic_flit_t,
+        ) (
+            clk_i                         ,
+            rst_ni                        ,
+            valid_i: floo_wide_arb_req_in ,
+            data_i : floo_wide_arb_in     ,
+            ready_o: floo_wide_arb_gnt_out,
+            data_o : floo_wide_arb_data   ,
+            ready_i: floo_wide_arb_ready  ,
+            valid_o: floo_wide_arb_valid  ,
+        );
+
+        inst i_wide_out_cut: common_cells::cc_spill_register #(
+            data_t: floo_wide_chan_t   ,
+            Bypass: !ChimneyCfgW.CutOup,
+        ) (
+            clk_i                                          ,
+            rst_ni                                         ,
+            clr_i  : 1'b0                                  ,
+            valid_i: floo_wide_arb_valid                   ,
+            ready_o: floo_wide_arb_ready                   ,
+            data_i : floo_wide_arb_data as floo_wide_chan_t,
+            valid_o: floo_wide_req_arb_valid_out           ,
+            ready_i: floo_wide_req_arb_gnt_in              ,
+            data_o : floo_wide_o.wide                      ,
+        );
+
+        if EnDecoupledRW :gen_vc_rw_ack {
+            assign floo_wide_o.valid[Write] = if (floo_wide_o.wide[0].generic.hdr.axi_ch != WideR) ?
+                floo_wide_req_arb_valid_out
+            :
+                1'b0
+            ;
+            assign floo_wide_o.valid[Read]  = if (floo_wide_o.wide[0].generic.hdr.axi_ch == WideR) ?
+                floo_wide_req_arb_valid_out
+            :
+                1'b0
+            ;
+            assign floo_wide_req_arb_gnt_in = if (floo_wide_o.wide[0].generic.hdr.axi_ch != WideR) ?
+                floo_wide_i.ready[Write]
+            :
+                floo_wide_i.ready[Read]
+            ;
+        } else :gen_no_vc_rw_ack {
+            assign floo_wide_o.valid        = floo_wide_req_arb_valid_out;
+            assign floo_wide_req_arb_gnt_in = floo_wide_i.ready;
+        }
+    } else if NumWidePhysChannels == 2 :gen_wide_phys_ch {
+        assign floo_wide_o.wide[0]      = floo_wide_arb_in[1];
+        assign floo_wide_o.valid[0]     = floo_wide_arb_req_in[1];
+        assign floo_wide_arb_gnt_out[1] = floo_wide_i.ready[0];
+
+        assign floo_wide_o.wide[1]      = floo_wide_arb_in[2];
+        assign floo_wide_o.valid[1]     = floo_wide_arb_req_in[2];
+        assign floo_wide_arb_gnt_out[2] = floo_wide_i.ready[1];
+    }
+
+    var is_atop_b_rsp  : logic;
+    var is_atop_r_rsp  : logic;
+    var b_sel_atop     : logic;
+    var r_sel_atop     : logic;
+    var b_rob_pending_q: logic;
+    var r_rob_pending_q: logic;
+
+    assign is_atop_b_rsp = AtopSupport && axi_valid_in[NarrowB] && floo_rsp_unpack_generic.hdr.atop;
+    assign is_atop_r_rsp = AtopSupport && axi_valid_in[NarrowR] && floo_rsp_unpack_generic.hdr.atop;
+    assign b_sel_atop    = is_atop_b_rsp && !b_rob_pending_q;
+    assign r_sel_atop    = is_atop_r_rsp && !r_rob_pending_q;
+
+    assign axi_narrow_unpack_aw    = floo_req_in.narrow_aw.payload;
+    assign axi_narrow_unpack_w     = floo_req_in.narrow_w.payload;
+    assign axi_narrow_unpack_ar    = floo_req_in.narrow_ar.payload;
+    assign axi_narrow_unpack_r     = floo_rsp_in.narrow_r.payload;
+    assign axi_narrow_unpack_b     = floo_rsp_in.narrow_b.payload;
+    assign axi_wide_unpack_aw      = if (!EnDecoupledRW) ?
+        floo_wide_in_q.wide_aw.payload
+    :
+        floo_wide_in_wr_q.wide_aw.payload
+    ;
+    assign axi_wide_unpack_w       = if (!EnDecoupledRW) ?
+        floo_wide_in_q.wide_w.payload
+    :
+        floo_wide_in_wr_q.wide_w.payload
+    ;
+    assign axi_wide_unpack_ar      = floo_req_in.wide_ar.payload;
+    assign axi_wide_unpack_r       = if (!EnDecoupledRW) ?
+        floo_wide_in_q.wide_r.payload
+    :
+        floo_wide_in_rd_q.wide_r.payload
+    ;
+    assign axi_wide_unpack_b       = floo_rsp_in.wide_b.payload;
+    assign floo_req_unpack_generic = floo_req_in.generic;
+    assign floo_rsp_unpack_generic = floo_rsp_in.generic;
+
+    assign axi_valid_in[NarrowAw] = floo_req_in_valid && (floo_req_unpack_generic.hdr.axi_ch == NarrowAw);
+    assign axi_valid_in[NarrowW]  = floo_req_in_valid && (floo_req_unpack_generic.hdr.axi_ch == NarrowW);
+    assign axi_valid_in[NarrowAr] = floo_req_in_valid && (floo_req_unpack_generic.hdr.axi_ch == NarrowAr);
+    assign axi_valid_in[WideAr]   = floo_req_in_valid && (floo_req_unpack_generic.hdr.axi_ch == WideAr);
+    assign axi_valid_in[NarrowB]  = ChimneyCfgN.EnMgrPort && floo_rsp_in_valid
+        && (floo_rsp_unpack_generic.hdr.axi_ch == NarrowB);
+    assign axi_valid_in[NarrowR]  = ChimneyCfgN.EnMgrPort && floo_rsp_in_valid
+        && (floo_rsp_unpack_generic.hdr.axi_ch == NarrowR);
+    assign axi_valid_in[WideB]    = ChimneyCfgW.EnMgrPort && floo_rsp_in_valid
+        && (floo_rsp_unpack_generic.hdr.axi_ch == WideB);
+
+    assign axi_ready_out[NarrowAw] = axi_narrow_meta_buf_rsp_out.aw_ready;
+    assign axi_ready_out[NarrowW]  = axi_narrow_meta_buf_rsp_out.w_ready;
+    assign axi_ready_out[NarrowAr] = axi_narrow_meta_buf_rsp_out.ar_ready;
+    assign axi_ready_out[NarrowB]  = narrow_b_rob_ready_out || b_sel_atop && axi_narrow_req_in.b_ready;
+    assign axi_ready_out[NarrowR]  = narrow_r_rob_ready_out || r_sel_atop && axi_narrow_req_in.r_ready;
+    assign axi_ready_out[WideAw]   = axi_wide_meta_buf_rsp_out.aw_ready;
+    assign axi_ready_out[WideW]    = axi_wide_meta_buf_rsp_out.w_ready;
+    assign axi_ready_out[WideAr]   = axi_wide_meta_buf_rsp_out.ar_ready;
+    assign axi_ready_out[WideB]    = wide_b_rob_ready_out;
+    assign axi_ready_out[WideR]    = wide_r_rob_ready_out;
+
+    assign floo_req_out_ready = axi_ready_out[floo_req_unpack_generic.hdr.axi_ch];
+    assign floo_rsp_out_ready = axi_ready_out[floo_rsp_unpack_generic.hdr.axi_ch];
+
+    if EnDecoupledRW :gen_mux_decouple_rdwr {
+        assign floo_wide_unpack_generic_wr = floo_wide_in_wr_q.generic;
+        assign floo_wide_unpack_generic_rd = floo_wide_in_rd_q.generic;
+
+        assign axi_valid_in[WideR]      = ChimneyCfgW.EnMgrPort && floo_wide_in_rd_valid_q;
+        assign floo_wide_out_rd_ready_q = axi_ready_out[WideR];
+
+        inst i_wide_wr_flit_demux: common_cells::cc_stream_demux #(
+            NumOup: NumVirtualChannels,
+        ) (
+            inp_valid_i: floo_wide_in_wr_valid_q                                          ,
+            inp_ready_o: floo_wide_out_wr_ready_q                                         ,
+            oup_sel_i  : if floo_wide_unpack_generic_wr.hdr.axi_ch == WideAw ? 1'b1 : 1'b0,
+            oup_valid_o: {axi_valid_in[WideAw], axi_valid_in[WideW]},
+            oup_ready_i: {axi_ready_out[WideAw], axi_ready_out[WideW]},
+        );
+    } else :gen_nomux_decouple_rdwr {
+        assign floo_wide_out_ready_q = axi_ready_out[floo_wide_in_q.generic.hdr.axi_ch];
+        assign axi_valid_in[WideR]   = ChimneyCfgW.EnMgrPort && floo_wide_in_valid_q
+            && (floo_wide_in_q.generic.hdr.axi_ch == WideR);
+        assign axi_valid_in[WideAw]  = floo_wide_in_valid_q && (floo_wide_in_q.generic.hdr.axi_ch == WideAw);
+        assign axi_valid_in[WideW]   = floo_wide_in_valid_q && (floo_wide_in_q.generic.hdr.axi_ch == WideW);
+
+        assign floo_wide_unpack_generic_wr = floo_wide_in_q.generic;
+        assign floo_wide_unpack_generic_rd = floo_wide_in_q.generic;
+        assign floo_wide_in_rd_valid_q     = floo_wide_in_valid_q;
+        assign floo_wide_in_wr_valid_q     = floo_wide_in_valid_q;
+    }
+
+    assign axi_narrow_meta_buf_req_in = axi_narrow_req_t'{
+        aw      : axi_narrow_unpack_aw   ,
+        aw_valid: axi_valid_in[NarrowAw] ,
+        w       : axi_narrow_unpack_w    ,
+        w_valid : axi_valid_in[NarrowW]  ,
+        b_ready : floo_rsp_arb_gnt_out[0],
+        ar      : axi_narrow_unpack_ar   ,
+        ar_valid: axi_valid_in[NarrowAr] ,
+        r_ready : floo_rsp_arb_gnt_out[1],
+    };
+
+    assign axi_wide_meta_buf_req_in = axi_wide_req_t'{
+        aw      : axi_wide_unpack_aw      ,
+        aw_valid: axi_valid_in[WideAw]    ,
+        w       : axi_wide_unpack_w       ,
+        w_valid : axi_valid_in[WideW]     ,
+        b_ready : floo_rsp_arb_gnt_out[2] ,
+        ar      : axi_wide_unpack_ar      ,
+        ar_valid: axi_valid_in[WideAr]    ,
+        r_ready : floo_wide_arb_gnt_out[2],
+    };
+
+    assign narrow_b_rob_valid_in      = axi_valid_in[NarrowB] && !is_atop_b_rsp;
+    assign narrow_r_rob_valid_in      = axi_valid_in[NarrowR] && !is_atop_r_rsp;
+    assign axi_narrow_rsp_out.b_valid = narrow_b_rob_valid_out || is_atop_b_rsp;
+    assign axi_narrow_rsp_out.r_valid = narrow_r_rob_valid_out || is_atop_r_rsp;
+    assign narrow_b_rob_ready_in      = axi_narrow_req_in.b_ready && !b_sel_atop;
+    assign narrow_r_rob_ready_in      = axi_narrow_req_in.r_ready && !r_sel_atop;
+    assign wide_b_rob_valid_in        = axi_valid_in[WideB];
+    assign wide_r_rob_valid_in        = axi_valid_in[WideR];
+    assign axi_wide_rsp_out.b_valid   = wide_b_rob_valid_out;
+    assign axi_wide_rsp_out.r_valid   = wide_r_rob_valid_out;
+    assign wide_b_rob_ready_in        = axi_wide_req_in.b_ready;
+    assign wide_r_rob_ready_in        = axi_wide_req_in.r_ready;
+
+    assign axi_narrow_b_rob_in  = axi_narrow_unpack_b;
+    assign axi_narrow_r_rob_in  = axi_narrow_unpack_r;
+    assign axi_narrow_rsp_out.b = if (b_sel_atop) ? axi_narrow_unpack_b : axi_narrow_b_rob_out;
+    assign axi_narrow_rsp_out.r = if (r_sel_atop) ? axi_narrow_unpack_r : axi_narrow_r_rob_out;
+    assign axi_wide_b_rob_in    = axi_wide_unpack_b;
+    assign axi_wide_r_rob_in    = axi_wide_unpack_r;
+    assign axi_wide_rsp_out.b   = axi_wide_b_rob_out;
+    assign axi_wide_rsp_out.r   = axi_wide_r_rob_out;
+
+    var is_atop       : logic;
+    var atop_has_r_rsp: logic;
+    assign is_atop        = AtopSupport && axi_valid_in[NarrowAw]
+        && (axi_narrow_unpack_aw.atop != axi::axi_pkg::ATOP_NONE);
+    assign atop_has_r_rsp = AtopSupport && axi_valid_in[NarrowAw]
+        && axi_narrow_unpack_aw.atop[axi::axi_pkg::ATOP_R_RESP];
+
+    assign narrow_aw_buf_hdr_in = narrow_meta_buf_t'{id: axi_narrow_unpack_aw.id, hdr: floo_req_unpack_generic.hdr,};
+    assign narrow_ar_buf_hdr_in = narrow_meta_buf_t'{
+        id : if (is_atop && atop_has_r_rsp) ? axi_narrow_unpack_aw.id : axi_narrow_unpack_ar.id,
+        hdr: floo_req_unpack_generic.hdr                                                       ,
+    };
+    assign wide_aw_buf_hdr_in   = wide_meta_buf_t'{id: axi_wide_unpack_aw.id, hdr: floo_wide_unpack_generic_wr.hdr,};
+    assign wide_ar_buf_hdr_in   = wide_meta_buf_t'{id: axi_wide_unpack_ar.id, hdr: floo_req_unpack_generic.hdr,};
+
+    if ChimneyCfgN.EnSbrPort :gen_narrow_mgr_port {
+        inst i_narrow_meta_buffer: floo_meta_buffer #(
+            InIdWidth    : AxiCfgN.InIdWidth       ,
+            OutIdWidth   : AxiCfgN.OutIdWidth      ,
+            MaxTxns      : ChimneyCfgN.MaxTxns     ,
+            MaxUniqueIds : ChimneyCfgN.MaxUniqueIds,
+            AtopSupport  : AtopSupport             ,
+            MaxAtomicTxns: MaxAtomicTxns           ,
+            Sam          : Sam                     ,
+            buf_t        : narrow_meta_buf_t       ,
+            axi_in_req_t : axi_narrow_req_t        ,
+            axi_in_rsp_t : axi_narrow_rsp_t        ,
+            axi_out_req_t: axi_narrow_out_req_t    ,
+            axi_out_rsp_t: axi_narrow_out_rsp_t    ,
+            RouteCfg     : RouteCfg                ,
+            addr_t       : axi_addr_t              ,
+            sam_rule_t   : sam_rule_t              ,
+            id_t         : id_t                    ,
+            sam_idx_t    : sam_idx_t               ,
+            mask_sel_t   : mask_sel_t              ,
+        ) (
+            clk_i                                     ,
+            rst_ni                                    ,
+            test_enable_i                             ,
+            id_i         : id_i                       ,
+            axi_req_i    : axi_narrow_meta_buf_req_in ,
+            axi_rsp_o    : axi_narrow_meta_buf_rsp_out,
+            axi_req_o    : axi_narrow_meta_buf_req_out,
+            axi_rsp_i    : axi_narrow_meta_buf_rsp_in ,
+            aw_buf_i     : narrow_aw_buf_hdr_in       ,
+            ar_buf_i     : narrow_ar_buf_hdr_in       ,
+            r_buf_o      : narrow_ar_buf_hdr_out      ,
+            b_buf_o      : narrow_aw_buf_hdr_out      ,
+        );
+    } else :gen_no_narrow_mgr_port {
+        inst i_axi_err_slv: axi::axi_err_slv #(
+            AxiIdWidth: AxiCfgN.InIdWidth,
+            ATOPs     : AtopSupport      ,
+            axi_req_t : axi_narrow_req_t ,
+            axi_resp_t: axi_narrow_rsp_t ,
+        ) (
+            clk_i     : clk_i                      ,
+            rst_ni    : rst_ni                     ,
+            slv_req_i : axi_narrow_meta_buf_req_in ,
+            slv_resp_o: axi_narrow_meta_buf_rsp_out,
+        );
+        assign axi_narrow_meta_buf_req_out = '0;
+        assign narrow_ar_buf_hdr_out       = '0;
+        assign narrow_aw_buf_hdr_out       = '0;
+    }
+
+    if ChimneyCfgW.EnSbrPort :gen_wide_mgr_port {
+        inst i_wide_meta_buffer: floo_meta_buffer #(
+            InIdWidth    : AxiCfgW.InIdWidth       ,
+            OutIdWidth   : AxiCfgW.OutIdWidth      ,
+            MaxTxns      : ChimneyCfgW.MaxTxns     ,
+            MaxUniqueIds : ChimneyCfgW.MaxUniqueIds,
+            AtopSupport  : 1'b0                    ,
+            MaxAtomicTxns: '0                      ,
+            Sam          : Sam                     ,
+            buf_t        : wide_meta_buf_t         ,
+            axi_in_req_t : axi_wide_req_t          ,
+            axi_in_rsp_t : axi_wide_rsp_t          ,
+            axi_out_req_t: axi_wide_out_req_t      ,
+            axi_out_rsp_t: axi_wide_out_rsp_t      ,
+            RouteCfg     : RouteCfg                ,
+            addr_t       : axi_addr_t              ,
+            sam_rule_t   : sam_rule_t              ,
+            id_t         : id_t                    ,
+            sam_idx_t    : sam_idx_t               ,
+            mask_sel_t   : mask_sel_t              ,
+        ) (
+            clk_i                                   ,
+            rst_ni                                  ,
+            test_enable_i                           ,
+            id_i         : id_i                     ,
+            axi_req_i    : axi_wide_meta_buf_req_in ,
+            axi_rsp_o    : axi_wide_meta_buf_rsp_out,
+            axi_req_o    : axi_wide_meta_buf_req_out,
+            axi_rsp_i    : axi_wide_meta_buf_rsp_in ,
+            aw_buf_i     : wide_aw_buf_hdr_in       ,
+            ar_buf_i     : wide_ar_buf_hdr_in       ,
+            r_buf_o      : wide_ar_buf_hdr_out      ,
+            b_buf_o      : wide_aw_buf_hdr_out      ,
+        );
+    } else :gen_no_wide_mgr_port {
+        inst i_axi_err_slv: axi::axi_err_slv #(
+            AxiIdWidth: AxiCfgW.InIdWidth,
+            ATOPs     : 1'b1             ,
+            axi_req_t : axi_wide_req_t   ,
+            axi_resp_t: axi_wide_rsp_t   ,
+        ) (
+            clk_i     : clk_i                    ,
+            rst_ni    : rst_ni                   ,
+            slv_req_i : axi_wide_meta_buf_req_in ,
+            slv_resp_o: axi_wide_meta_buf_rsp_out,
+        );
+        assign axi_wide_meta_buf_req_out = '0;
+        assign wide_ar_buf_hdr_out       = '0;
+        assign wide_aw_buf_hdr_out       = '0;
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            b_rob_pending_q = '0;
+        } else {
+            b_rob_pending_q = narrow_b_rob_valid_out && !narrow_b_rob_ready_in && !is_atop_b_rsp;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            r_rob_pending_q = '0;
+        } else {
+            r_rob_pending_q = narrow_r_rob_valid_out && !narrow_r_rob_ready_in && !is_atop_r_rsp;
+        }
+    }
+}

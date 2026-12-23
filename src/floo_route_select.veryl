@@ -1,0 +1,196 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Michael Rogenmoser <michaero@iis.ee.ethz.ch>
+// Raphael Roth <raroth@student.ethz.ch>
+// Ported to Veryl from hw/floo_route_select.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_route_select #(
+    param NumRoutes     : u32                    = 2                              ,
+    param RouteAlgo     : floo_pkg::route_algo_e = floo_pkg::route_algo_e::IdTable,
+    param LockRouting   : bit                    = 1'b1                           ,
+    param IdWidth       : u32                    = 0                              ,
+    param NumAddrRules  : u32                    = 1                              ,
+    param RouteSelWidth : u32                    = $clog2(NumRoutes)              ,
+    param EnMultiCast   : bit                    = 1'b0                           ,
+    param flit_t        : type                   = floo_default_router_pkg::flit_t,
+    param addr_rule_t   : type                   = logic                          ,
+    param id_t          : type                   = floo_default_router_pkg::id_t  ,
+    param InversedSrcDst: bit                    = 1'b0                           ,
+) (
+    clk_i         : input  clock                                                     ,
+    rst_ni        : input  reset                                                     ,
+    test_enable_i : input  logic                                                     ,
+    xy_id_i       : input  id_t                                                      ,
+    id_route_map_i: input  addr_rule_t<common_cells::cc_pkg::iomsb(NumAddrRules) + 1>,
+    channel_i     : input  flit_t                                                    ,
+    valid_i       : input  logic                                                     ,
+    ready_i       : input  logic                                                     ,
+    channel_o     : output flit_t                                                    ,
+    route_sel_o   : output logic      <NumRoutes>                                    ,
+    route_sel_id_o: output logic      <RouteSelWidth>                                ,
+) {
+    import floo_pkg::*;
+    import floo_pkg::route_algo_e::*;
+    import floo_pkg::route_direction_e::*;
+    import floo_pkg::collect_reserved_op_e::*;
+
+    var route_sel   : logic<NumRoutes>    ;
+    var route_sel_id: logic<RouteSelWidth>;
+
+    var route_sel_multicast: logic<NumRoutes>;
+    var route_sel_unicast  : logic<NumRoutes>;
+
+    if RouteAlgo == IdTable :gen_id_table {
+        var id_table_result: logic<RouteSelWidth>;
+        assign channel_o = channel_i;
+
+        inst i_id_decode: common_cells::cc_addr_decode #(
+            NoIndices: NumRoutes   ,
+            NoRules  : NumAddrRules,
+            addr_t   : id_t        ,
+            rule_t   : addr_rule_t ,
+            Napot    : 0           ,
+        ) (
+            addr_i          : channel_i.hdr.dst_id,
+            addr_map_i      : id_route_map_i      ,
+            idx_o           : id_table_result     ,
+            dec_valid_o     : _                   ,
+            dec_error_o     : _                   ,
+            default_idx_i   : '0                  ,
+            en_default_idx_i: '0                  ,
+        );
+
+        always_comb {
+            route_sel_id               = id_table_result;
+            route_sel                  = '0;
+            route_sel[id_table_result] = 1'b1;
+        }
+    } else if RouteAlgo == SourceRouting :gen_consumption {
+        always_comb {
+            route_sel_id            = channel_i.hdr.dst_id[RouteSelWidth - 1:0];
+            route_sel               = '0;
+            route_sel[route_sel_id] = 1'b1;
+            channel_o               = channel_i;
+            channel_o.hdr.dst_id    = channel_i.hdr.dst_id >> RouteSelWidth;
+        }
+    } else if RouteAlgo == XYRouting || RouteAlgo == YXRouting :gen_dor_routing {
+        if EnMultiCast :gen_mcast_route_sel {
+            inst i_route_xymask: floo_route_xymask #(
+                NumRoutes: NumRoutes,
+                flit_t   : flit_t   ,
+                id_t     : id_t     ,
+                FwdMode  : 1'b1     ,
+                RouteAlgo: RouteAlgo,
+            ) (
+                channel_i  : channel_i          ,
+                xy_id_i    : xy_id_i            ,
+                route_sel_o: route_sel_multicast,
+            );
+        } else :gen_no_mcast {
+            assign route_sel_multicast = '0;
+        }
+
+        if RouteAlgo == XYRouting :gen_xy_routing {
+            var id_in: id_t;
+            assign id_in = channel_i.hdr.dst_id as id_t;
+            always_comb {
+                route_sel_id = East;
+                if id_in.x == xy_id_i.x && id_in.y == xy_id_i.y {
+                    route_sel_id = Eject + channel_i.hdr.dst_id.port_id;
+                } else if id_in.x == xy_id_i.x {
+                    if id_in.y <: xy_id_i.y {
+                        route_sel_id = South;
+                    } else {
+                        route_sel_id = North;
+                    }
+                } else {
+                    if id_in.x <: xy_id_i.x {
+                        route_sel_id = West;
+                    } else {
+                        route_sel_id = East;
+                    }
+                }
+                route_sel_unicast               = '0;
+                route_sel_unicast[route_sel_id] = 1'b1;
+            }
+        } else :gen_yx_routing {
+            var id_in: id_t;
+            assign id_in = channel_i.hdr.dst_id as id_t;
+            always_comb {
+                route_sel_id = North;
+                if id_in.x == xy_id_i.x && id_in.y == xy_id_i.y {
+                    route_sel_id = Eject + channel_i.hdr.dst_id.port_id;
+                } else if id_in.y == xy_id_i.y {
+                    if id_in.x <: xy_id_i.x {
+                        route_sel_id = West;
+                    } else {
+                        route_sel_id = East;
+                    }
+                } else {
+                    if id_in.y <: xy_id_i.y {
+                        route_sel_id = South;
+                    } else {
+                        route_sel_id = North;
+                    }
+                }
+                route_sel_unicast               = '0;
+                route_sel_unicast[route_sel_id] = 1'b1;
+            }
+        }
+        if EnMultiCast :gen_mcast_out_sel {
+            assign route_sel = if (channel_i.hdr.collective_op == Multicast) ? route_sel_multicast : route_sel_unicast;
+        } else :gen_unicast_route_sel {
+            assign route_sel = route_sel_unicast;
+        }
+        assign channel_o = channel_i;
+    } else :gen_err {
+        initial {
+            $fatal(1, "Routing algorithm unknown");
+        }
+    }
+
+    if LockRouting :gen_lock {
+        var locked_route_d: logic;
+        var locked_route_q: logic;
+
+        always_comb {
+            locked_route_d = locked_route_q;
+            if ready_i && valid_i {
+                locked_route_d = ~channel_i.hdr.last;
+            }
+        }
+
+        var route_sel_q   : logic<NumRoutes>    ;
+        var route_sel_id_q: logic<RouteSelWidth>;
+
+        assign route_sel_o    = if locked_route_q ? route_sel_q : route_sel;
+        assign route_sel_id_o = if locked_route_q ? route_sel_id_q : route_sel_id;
+
+        always_ff (clk_i, rst_ni) {
+            if_reset {
+                locked_route_q = '0;
+            } else {
+                locked_route_q = locked_route_d;
+            }
+        }
+        always_ff (clk_i, rst_ni) {
+            if_reset {
+                route_sel_q = '0;
+            } else if ~locked_route_q {
+                route_sel_q = route_sel;
+            }
+        }
+        always_ff (clk_i, rst_ni) {
+            if_reset {
+                route_sel_id_q = '0;
+            } else if ~locked_route_q {
+                route_sel_id_q = route_sel_id;
+            }
+        }
+    } else :gen_no_lock {
+        assign route_sel_o    = route_sel;
+        assign route_sel_id_o = route_sel_id;
+    }
+}

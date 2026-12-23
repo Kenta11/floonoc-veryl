@@ -1,0 +1,21 @@
+[project]
+name = "floonoc"
+version = "0.1.0"
+license = "SHL-0.51"
+
+[build]
+clock_type = "posedge"
+reset_type = "async_low"
+filelist_type = "absolute"
+sources = ["src"]
+target = {type = "directory", path = "target"}
+sourcemap_target = {type = "none"}
+
+[lint.portability]
+allow_in_dependencies = ["initial_assign"]
+
+[dependencies]
+axi = {path = "deps/axi"}
+axi_riscv_atomics = {path = "deps/axi_riscv_atomics"}
+common_cells = {path = "deps/common_cells"}
+tech_cells_generic = {path = "deps/tech_cells_generic"}

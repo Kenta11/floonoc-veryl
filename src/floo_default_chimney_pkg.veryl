@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: SHL-0.51
+
+package floo_default_chimney_pkg {
+    struct id_t {
+        x      : logic<2>,
+        y      : logic<2>,
+        port_id: logic   ,
+    }
+
+    struct mask_sel_t {
+        offset : u32,
+        len    : u32,
+        base_id: u32,
+    }
+
+    type collect_op_t = logic<3>;
+
+    struct axi_hdr_t {
+        rob_req        : logic             ,
+        rob_idx        : logic             ,
+        dst_id         : id_t              ,
+        collective_mask: id_t              ,
+        src_id         : id_t              ,
+        last           : logic             ,
+        atop           : logic             ,
+        axi_ch         : floo_pkg::axi_ch_e,
+        collective_op  : collect_op_t      ,
+    }
+
+    struct nw_hdr_t {
+        rob_req        : logic            ,
+        rob_idx        : logic            ,
+        dst_id         : id_t             ,
+        collective_mask: id_t             ,
+        src_id         : id_t             ,
+        last           : logic            ,
+        atop           : logic            ,
+        axi_ch         : floo_pkg::nw_ch_e,
+        collective_op  : collect_op_t     ,
+    }
+
+    struct axi_user_struct_t {
+        mcast_mask: logic<64>,
+        user      : logic    ,
+    }
+
+    struct nw_user_struct_t {
+        collective_mask: logic       <64>,
+        collective_op  : collect_op_t    ,
+    }
+
+    struct axi_generic_flit_t {
+        hdr    : axi_hdr_t   ,
+        payload: logic    <8>,
+    }
+
+    union axi_chan_t {
+        generic: axi_generic_flit_t,
+    }
+
+    struct nw_generic_flit_t {
+        hdr    : nw_hdr_t   ,
+        payload: logic   <8>,
+    }
+
+    union nw_chan_t {
+        generic: nw_generic_flit_t,
+    }
+
+    struct axi_req_t {
+        valid : logic     ,
+        ready : logic     ,
+        credit: logic     ,
+        req   : axi_chan_t,
+    }
+
+    struct axi_rsp_t {
+        valid : logic     ,
+        ready : logic     ,
+        credit: logic     ,
+        rsp   : axi_chan_t,
+    }
+
+    struct nw_req_t {
+        valid : logic    ,
+        ready : logic    ,
+        credit: logic    ,
+        req   : nw_chan_t,
+    }
+
+    struct nw_rsp_t {
+        valid : logic    ,
+        ready : logic    ,
+        credit: logic    ,
+        rsp   : nw_chan_t,
+    }
+
+    struct nw_wide_t {
+        valid : logic    <2>,
+        ready : logic    <2>,
+        credit: logic    <2>,
+        wide  : nw_chan_t<2>,
+    }
+
+    const AxiCfg    : floo_pkg::axi_cfg_t = floo_pkg::axi_cfg_t'{
+        AddrWidth : 64,
+        DataWidth : 64,
+        UserWidth : 1 ,
+        InIdWidth : 4 ,
+        OutIdWidth: 4
+    };
+}

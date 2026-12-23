@@ -1,0 +1,129 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Lorenzo Leone <lleone@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_vc_arbiter.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_vc_arbiter #(
+    param NumVirtChannels: u32                 = 1                           ,
+    param flit_t         : type                = logic                       ,
+    param NumPhysChannels: u32                 = 1                           ,
+    param VcImpl         : floo_pkg::vc_impl_e = floo_pkg::vc_impl_e::VcNaive,
+    param NumCredits     : u32                 = 3                           ,
+) (
+    clk_i   : input  clock                  ,
+    rst_ni  : input  reset                  ,
+    valid_i : input  logic <NumVirtChannels>,
+    ready_o : output logic <NumVirtChannels>,
+    data_i  : input  flit_t<NumVirtChannels>,
+    ready_i : input  logic <NumVirtChannels>,
+    valid_o : output logic <NumVirtChannels>,
+    data_o  : output flit_t<NumPhysChannels>,
+    credit_i: input  logic <NumVirtChannels>,
+) {
+    import floo_pkg::*;
+    import floo_pkg::vc_impl_e::*;
+
+    if NumVirtChannels == NumPhysChannels :gen_virt_eq_phys {
+        assign valid_o = valid_i;
+        assign ready_o = ready_i;
+        assign data_o  = data_i;
+    } else if NumPhysChannels == 1 :gen_single_phys {
+        type arb_idx_t  = logic    <$clog2(NumVirtChannels)>;
+        var vc_arb_idx: arb_idx_t                         ;
+
+        var vc_arb_req_in : logic<NumVirtChannels>;
+        var vc_arb_req_out: logic                 ;
+        var vc_arb_gnt_in : logic                 ;
+
+        var credit_handshake: logic<NumVirtChannels>;
+        var credit_left     : logic<NumVirtChannels>;
+
+        var mask_q: logic<NumVirtChannels>;
+        var mask_d: logic<NumVirtChannels>;
+
+        if VcImpl == VcPreemptValid :gen_preempt_valid_mask {
+            always_comb {
+                mask_d = mask_q;
+                if vc_arb_req_out {
+                    if !vc_arb_gnt_in {
+                        if ready_i[~vc_arb_idx] && valid_i[~vc_arb_idx] {
+                            mask_d = ~(1'b1 << vc_arb_idx);
+                        }
+                    } else {
+                        mask_d = '1;
+                    }
+                }
+            }
+
+            always_ff (clk_i, rst_ni) {
+                if_reset {
+                    mask_q = '1;
+                } else {
+                    mask_q = mask_d;
+                }
+            }
+        }
+
+        if VcImpl == VcPreemptValid :gen_preempt_valid {
+            assign vc_arb_req_in = valid_i & mask_q;
+        } else if VcImpl == VcCredit :gen_credit_based {
+            assign vc_arb_req_in = valid_i & credit_left;
+        } else :gen_standard {
+            assign vc_arb_req_in = valid_i & ready_i;
+        }
+
+        assign credit_handshake = valid_o & ready_o;
+
+        assign vc_arb_gnt_in = ready_i[vc_arb_idx];
+
+        always_comb {
+            valid_o             = '0;
+            valid_o[vc_arb_idx] = vc_arb_req_out;
+        }
+
+        inst i_rr_vc_arbiter: common_cells::cc_rr_arb_tree #(
+            NumIn    : NumVirtChannels,
+            data_t   : flit_t         ,
+            AxiVldRdy: 1'b0           ,
+            LockIn   : 1'b0           ,
+        ) (
+            clk_i : clk_i         ,
+            rst_ni: rst_ni        ,
+            clr_i : 1'b0          ,
+            rr_i  : '0            ,
+            req_i : vc_arb_req_in ,
+            gnt_o : ready_o       ,
+            data_i: data_i        ,
+            req_o : vc_arb_req_out,
+            gnt_i : vc_arb_gnt_in ,
+            data_o: data_o        ,
+            idx_o : vc_arb_idx    ,
+        );
+
+        if VcImpl == VcCredit :gen_credit {
+            for v in 0..NumVirtChannels :gen_vc_credits {
+                #[allow(missing_port)]
+                inst i_vc_credit_counter: common_cells::cc_credit_counter #(
+                    NumCredits: NumCredits,
+                ) (
+                    clk_i        : clk_i              ,
+                    rst_ni       : rst_ni             ,
+                    credit_o     : _                  ,
+                    credit_give_i: credit_i[v]        ,
+                    credit_take_i: credit_handshake[v],
+                    credit_init_i: 1'b0               ,
+                    credit_left_o: credit_left[v]     ,
+                    credit_crit_o: _                  ,
+                    credit_full_o: _                  ,
+                );
+            }
+        }
+    } else :gen_odd_phys {
+        initial {
+            $fatal(1, "unimplemented!");
+        }
+    }
+}

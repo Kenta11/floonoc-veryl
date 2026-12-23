@@ -1,0 +1,327 @@
+// Copyright 2025 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Raphael Roth <raroth@student.ethz.ch>
+// Ported to Veryl from hw/floo_alu.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+package floo_alu_pkg {
+    const NumIntFormats: u32 = 8;
+    const IntFormatBits: u32 = $clog2(NumIntFormats);
+
+    enum alu_int_format_e: logic<IntFormatBits> {
+        INT8,
+        UINT8,
+        INT16,
+        UINT16,
+        INT32,
+        UINT32,
+        INT64,
+        UINT64,
+    }
+
+    function int_width (
+        ifmt: input alu_int_format_e,
+    ) -> u32 {
+        case ifmt {
+            alu_int_format_e::INT8  : return 8;
+            alu_int_format_e::UINT8 : return 8;
+            alu_int_format_e::INT16 : return 16;
+            alu_int_format_e::UINT16: return 16;
+            alu_int_format_e::INT32 : return 32;
+            alu_int_format_e::UINT32: return 32;
+            alu_int_format_e::INT64 : return 64;
+            alu_int_format_e::UINT64: return 64;
+            default                 : {
+                return alu_int_format_e::INT8;
+            }
+        }
+    }
+
+    const NumIntOperation : u32 = 4;
+    const IntOperationBits: u32 = $clog2(NumIntOperation);
+
+    enum alu_operation_e: logic<IntOperationBits> {
+        ADD,
+        MUL,
+        MIN,
+        MAX,
+    }
+
+    struct alu_status_t {
+        is_zero: logic,
+    }
+}
+
+module floo_reduction_alu #(
+    param collect_op_t    : type = logic,
+    param FirstNarrowSeqOp: u32  = 0    ,
+) (
+    clk_i           : input  clock           ,
+    rst_ni          : input  reset           ,
+    flush_i         : input  logic           ,
+    alu_req_op1_i   : input  logic       <64>,
+    alu_req_op2_i   : input  logic       <64>,
+    alu_req_type_i  : input  collect_op_t    ,
+    alu_req_valid_i : input  logic           ,
+    alu_req_ready_o : output logic           ,
+    alu_resp_data_o : output logic       <64>,
+    alu_resp_valid_o: output logic           ,
+    alu_resp_ready_i: input  logic           ,
+) {
+    import floo_pkg::*;
+
+    struct alu_in_t {
+        operands    : logic                         <2, 64>,
+        op          : floo_alu_pkg::alu_operation_e        ,
+        fmt         : floo_alu_pkg::alu_int_format_e       ,
+        vectorial_op: logic                                ,
+    }
+
+    struct alu_out_t {
+        result: logic<64>,
+    }
+
+    var alu_in : alu_in_t ;
+    var alu_out: alu_out_t;
+
+    const IntAddId : u32 = 0;
+    const IntMulId : u32 = 1;
+    const IntMinSId: u32 = 2;
+    const IntMinUId: u32 = 3;
+    const IntMaxSId: u32 = 4;
+    const IntMaxUId: u32 = 5;
+
+    var narrow_op_id: logic<$bits(collect_op_t)>;
+    assign narrow_op_id = alu_req_type_i - FirstNarrowSeqOp;
+
+    always_comb {
+        alu_in = '0;
+
+        alu_in.vectorial_op = 1'b0;
+        alu_in.operands[0]  = alu_req_op1_i;
+        alu_in.operands[1]  = alu_req_op2_i;
+
+        case narrow_op_id {
+            (IntAddId): {
+                alu_in.op  = floo_alu_pkg::alu_operation_e::ADD;
+                alu_in.fmt = floo_alu_pkg::alu_int_format_e::INT32;
+            }
+            (IntMulId): {
+                alu_in.op  = floo_alu_pkg::alu_operation_e::MUL;
+                alu_in.fmt = floo_alu_pkg::alu_int_format_e::INT32;
+            }
+            (IntMinSId): {
+                alu_in.op  = floo_alu_pkg::alu_operation_e::MIN;
+                alu_in.fmt = floo_alu_pkg::alu_int_format_e::INT32;
+            }
+            (IntMinUId): {
+                alu_in.op  = floo_alu_pkg::alu_operation_e::MIN;
+                alu_in.fmt = floo_alu_pkg::alu_int_format_e::UINT32;
+            }
+            (IntMaxSId): {
+                alu_in.op  = floo_alu_pkg::alu_operation_e::MAX;
+                alu_in.fmt = floo_alu_pkg::alu_int_format_e::INT32;
+            }
+            (IntMaxUId): {
+                alu_in.op  = floo_alu_pkg::alu_operation_e::MAX;
+                alu_in.fmt = floo_alu_pkg::alu_int_format_e::UINT32;
+            }
+            default: {
+                alu_in.op  = floo_alu_pkg::alu_operation_e::ADD;
+                alu_in.fmt = floo_alu_pkg::alu_int_format_e::INT32;
+            }
+        }
+    }
+
+    inst i_alu: floo_alu_top #(
+        tag_t    : logic,
+        CutOutput: 1'b1 ,
+        CutInput : 1'b0 ,
+    ) (
+        clk_i        : clk_i              ,
+        rst_ni       : rst_ni             ,
+        flush_i      : flush_i            ,
+        operands_i   : alu_in.operands    ,
+        op_i         : alu_in.op          ,
+        fmt_i        : alu_in.fmt         ,
+        vector_mode_i: alu_in.vectorial_op,
+        tag_i        : 1'b0               ,
+        in_valid_i   : alu_req_valid_i    ,
+        in_ready_o   : alu_req_ready_o    ,
+        result_o     : alu_out.result     ,
+        status_o     : _                  ,
+        tag_o        : _                  ,
+        out_valid_o  : alu_resp_valid_o   ,
+        out_ready_i  : alu_resp_ready_i   ,
+    );
+
+    assign alu_resp_data_o = alu_out.result;
+}
+
+module floo_alu_top #(
+    param tag_t      : type = logic,
+    param CutOutput  : bit  = 1'b1 ,
+    param CutInput   : bit  = 1'b1 ,
+    const WIDTH      : u32  = 64   ,
+    const NumOperands: u32  = 2    ,
+) (
+    clk_i        : input  clock                                             ,
+    rst_ni       : input  reset                                             ,
+    flush_i      : input  logic                                             ,
+    operands_i   : input  logic                         <NumOperands, WIDTH>,
+    op_i         : input  floo_alu_pkg::alu_operation_e                     ,
+    fmt_i        : input  floo_alu_pkg::alu_int_format_e                    ,
+    vector_mode_i: input  logic                                             ,
+    tag_i        : input  tag_t                                             ,
+    in_valid_i   : input  logic                                             ,
+    in_ready_o   : output logic                                             ,
+    result_o     : output logic                         <WIDTH>             ,
+    status_o     : output floo_alu_pkg::alu_status_t                        ,
+    tag_o        : output tag_t                                             ,
+    out_valid_o  : output logic                                             ,
+    out_ready_i  : input  logic                                             ,
+) {
+    struct cut_input_t {
+        operands   : logic                         <NumOperands, WIDTH>,
+        op         : floo_alu_pkg::alu_operation_e                     ,
+        fmt        : floo_alu_pkg::alu_int_format_e                    ,
+        vector_mode: logic                                             ,
+        tag        : tag_t                                             ,
+    }
+
+    struct cut_output_t {
+        result: logic                     <WIDTH>,
+        status: floo_alu_pkg::alu_status_t       ,
+        tag   : tag_t                            ,
+    }
+
+    var operands_q   : logic                         <NumOperands, WIDTH>;
+    var op_q         : floo_alu_pkg::alu_operation_e                     ;
+    var fmt_q        : floo_alu_pkg::alu_int_format_e                    ;
+    var vector_mode_q: logic                                             ;
+    var tag_q        : tag_t                                             ;
+    var in_valid_q   : logic                                             ;
+    var in_ready_q   : logic                                             ;
+
+    var result_d   : logic                     <WIDTH>;
+    var status_d   : floo_alu_pkg::alu_status_t       ;
+    var tag_d      : tag_t                            ;
+    var out_valid_d: logic                            ;
+    var out_ready_d: logic                            ;
+
+    var operands_32 : logic<NumOperands, 32>;
+    var res_32      : logic<32>             ;
+    var adder_res_32: logic<32>             ;
+    var mul_res_32  : logic<32>             ;
+    var min_res_32  : logic<32>             ;
+    var max_res_32  : logic<32>             ;
+
+    if CutInput == 1'b1 :gen_input_cut {
+        var cut_data_o: cut_input_t;
+        assign {operands_q, op_q, fmt_q, vector_mode_q, tag_q} = cut_data_o;
+
+        inst i_output_cut: common_cells::cc_spill_register_flushable #(
+            data_t: cut_input_t,
+            Bypass: 1'b0       ,
+        ) (
+            clk_i  : clk_i                                          ,
+            rst_ni : rst_ni                                         ,
+            clr_i  : 1'b0                                           ,
+            valid_i: in_valid_i                                     ,
+            flush_i: flush_i                                        ,
+            ready_o: in_ready_o                                     ,
+            data_i : {operands_i, op_i, fmt_i, vector_mode_i, tag_i},
+            valid_o: in_valid_q                                     ,
+            ready_i: in_ready_q                                     ,
+            data_o : cut_data_o                                     ,
+        );
+    } else :gen_no_input_cut {
+        assign operands_q    = operands_i;
+        assign op_q          = op_i;
+        assign fmt_q         = fmt_i;
+        assign vector_mode_q = vector_mode_i;
+        assign tag_q         = tag_i;
+        assign in_valid_q    = in_valid_i;
+        assign in_ready_o    = in_ready_q;
+    }
+
+    for i in 0..NumOperands :gen_operands_32 {
+        assign operands_32[i] = operands_q[i][31:0];
+    }
+
+    assign adder_res_32 = operands_32[1] + operands_32[0];
+
+    always_comb {
+        mul_res_32 = '0;
+        for i in 0..32 {
+            mul_res_32 = if (|((operands_32[0] >> i) & 1)) ? mul_res_32 + (operands_32[1] << i) : mul_res_32;
+        }
+    }
+
+    always_comb {
+        var sign: logic;
+
+        max_res_32 = '0;
+        min_res_32 = '0;
+        sign       = 1'b0;
+
+        if fmt_q == floo_alu_pkg::alu_int_format_e::INT32 {
+            sign = 1'b1;
+        }
+
+        if $signed({sign & operands_32[0][31], operands_32[0]})
+            >: $signed({sign & operands_32[1][31], operands_32[1]}) {
+            max_res_32 = operands_32[0];
+            min_res_32 = operands_32[1];
+        } else {
+            max_res_32 = operands_32[1];
+            min_res_32 = operands_32[0];
+        }
+    }
+
+    always_comb {
+        res_32 = '0;
+        case op_q {
+            floo_alu_pkg::alu_operation_e::ADD: res_32 = adder_res_32;
+            floo_alu_pkg::alu_operation_e::MUL: res_32 = mul_res_32;
+            floo_alu_pkg::alu_operation_e::MIN: res_32 = min_res_32;
+            floo_alu_pkg::alu_operation_e::MAX: res_32 = max_res_32;
+            default                           : res_32 = '0;
+        }
+    }
+
+    assign result_d = {res_32[31] repeat 32, res_32};
+
+    assign tag_d            = tag_q;
+    assign out_valid_d      = in_valid_q;
+    assign in_ready_q       = out_ready_d;
+    assign status_d.is_zero = ~(|res_32);
+
+    if CutOutput == 1'b1 :gen_output_cut {
+        var cut_data_o: cut_output_t;
+        assign {result_o, status_o, tag_o} = cut_data_o;
+
+        inst i_output_cut: common_cells::cc_spill_register_flushable #(
+            data_t: cut_output_t,
+            Bypass: 1'b0        ,
+        ) (
+            clk_i  : clk_i                      ,
+            rst_ni : rst_ni                     ,
+            clr_i  : 1'b0                       ,
+            valid_i: out_valid_d                ,
+            flush_i: flush_i                    ,
+            ready_o: out_ready_d                ,
+            data_i : {result_d, status_d, tag_d},
+            valid_o: out_valid_o                ,
+            ready_i: out_ready_i                ,
+            data_o : cut_data_o                 ,
+        );
+    } else :gen_no_output_cut {
+        assign result_o    = result_d;
+        assign status_o    = status_d;
+        assign tag_o       = tag_d;
+        assign out_valid_o = out_valid_d;
+        assign out_ready_d = out_ready_i;
+    }
+}

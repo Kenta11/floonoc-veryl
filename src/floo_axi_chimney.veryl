@@ -1,0 +1,1026 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Lorenzso Leone <lleone@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_axi_chimney.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_axi_chimney #(
+    param AxiCfg       : floo_pkg::axi_cfg_t     = floo_default_chimney_pkg::AxiCfg   ,
+    param ChimneyCfg   : floo_pkg::chimney_cfg_t = floo_pkg::ChimneyDefaultCfg        ,
+    param RouteCfg     : floo_pkg::route_cfg_t   = floo_pkg::RouteDefaultCfg          ,
+    param AtopSupport  : bit                     = 1'b1                               ,
+    param MaxAtomicTxns: u32                     = 1                                  ,
+    param id_t         : type                    = floo_default_chimney_pkg::id_t     ,
+    param rob_idx_t    : type                    = logic                              ,
+    param route_t      : type                    = logic                              ,
+    param dst_t        : type                    = id_t                               ,
+    param hdr_t        : type                    = floo_default_chimney_pkg::axi_hdr_t,
+    param collect_op_t : type                    = logic                              ,
+    param sam_rule_t   : type                    = logic                              ,
+    param Sam          : sam_rule_t             <common_cells::cc_pkg::iomsb(RouteCfg.NumSamRules)
+        + 1> = '0                                         ,
+    param sam_idx_t    : type                    = id_t                                       ,
+    param mask_sel_t   : type                    = floo_default_chimney_pkg::mask_sel_t       ,
+    param axi_in_req_t : type                    = axi::axi_default_pkg::req_t                ,
+    param axi_in_rsp_t : type                    = axi::axi_default_pkg::rsp_t                ,
+    param axi_out_req_t: type                    = axi::axi_default_pkg::req_t                ,
+    param axi_out_rsp_t: type                    = axi::axi_default_pkg::rsp_t                ,
+    param floo_req_t   : type                    = floo_default_chimney_pkg::axi_req_t        ,
+    param floo_rsp_t   : type                    = floo_default_chimney_pkg::axi_rsp_t        ,
+    param sram_cfg_t   : type                    = logic                                      ,
+    param user_struct_t: type                    = floo_default_chimney_pkg::axi_user_struct_t,
+) (
+    clk_i        : input  clock                                                             ,
+    rst_ni       : input  reset                                                             ,
+    test_enable_i: input  logic                                                             ,
+    sram_cfg_i   : input  sram_cfg_t                                                        ,
+    axi_in_req_i : input  axi_in_req_t                                                      ,
+    axi_in_rsp_o : output axi_in_rsp_t                                                      ,
+    axi_out_req_o: output axi_out_req_t                                                     ,
+    axi_out_rsp_i: input  axi_out_rsp_t                                                     ,
+    id_i         : input  id_t                                                              ,
+    route_table_i: input  route_t      <common_cells::cc_pkg::iomsb(RouteCfg.NumRoutes) + 1>,
+    floo_req_o   : output floo_req_t                                                        ,
+    floo_rsp_o   : output floo_rsp_t                                                        ,
+    floo_req_i   : input  floo_req_t                                                        ,
+    floo_rsp_i   : input  floo_rsp_t                                                        ,
+) {
+    import floo_pkg::*;
+    import floo_pkg::axi_ch_e::*;
+    import floo_pkg::collect_reserved_op_e::*;
+
+    const CollectOpCfg: collect_op_fe_cfg_t = RouteCfg.CollectiveCfg.OpCfg;
+
+    type axi_addr_t   = logic<common_cells::cc_pkg::iomsb(AxiCfg.AddrWidth) + 1>    ;
+    type axi_in_id_t  = logic<common_cells::cc_pkg::iomsb(AxiCfg.InIdWidth) + 1>    ;
+    type axi_out_id_t = logic<common_cells::cc_pkg::iomsb(AxiCfg.OutIdWidth) + 1>   ;
+    type axi_user_t   = logic<common_cells::cc_pkg::iomsb(AxiCfg.UserWidth) + 1>    ;
+    type axi_data_t   = logic<common_cells::cc_pkg::iomsb(AxiCfg.DataWidth) + 1>    ;
+    type axi_strb_t   = logic<common_cells::cc_pkg::iomsb(AxiCfg.DataWidth / 8) + 1>;
+
+    struct axi_aw_chan_t {
+        id    : axi_in_id_t           ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_user_t            ,
+    }
+
+    struct axi_w_chan_t {
+        data: axi_data_t,
+        strb: axi_strb_t,
+        last: logic     ,
+        user: axi_user_t,
+    }
+
+    struct axi_b_chan_t {
+        id  : axi_in_id_t         ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_user_t          ,
+    }
+
+    struct axi_ar_chan_t {
+        id    : axi_in_id_t           ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        user  : axi_user_t            ,
+    }
+
+    struct axi_r_chan_t {
+        id  : axi_in_id_t         ,
+        data: axi_data_t          ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+        user: axi_user_t          ,
+    }
+
+    struct axi_req_t {
+        aw      : axi_aw_chan_t,
+        aw_valid: logic        ,
+        w       : axi_w_chan_t ,
+        w_valid : logic        ,
+        b_ready : logic        ,
+        ar      : axi_ar_chan_t,
+        ar_valid: logic        ,
+        r_ready : logic        ,
+    }
+
+    struct axi_rsp_t {
+        aw_ready: logic       ,
+        ar_ready: logic       ,
+        w_ready : logic       ,
+        b_valid : logic       ,
+        b       : axi_b_chan_t,
+        r_valid : logic       ,
+        r       : axi_r_chan_t,
+    }
+
+    struct axi_out_aw_chan_t {
+        id    : axi_out_id_t          ,
+        addr  : axi_addr_t            ,
+        len   : axi::axi_pkg::len_t   ,
+        size  : axi::axi_pkg::size_t  ,
+        burst : axi::axi_pkg::burst_t ,
+        lock  : logic                 ,
+        cache : axi::axi_pkg::cache_t ,
+        prot  : axi::axi_pkg::prot_t  ,
+        qos   : axi::axi_pkg::qos_t   ,
+        region: axi::axi_pkg::region_t,
+        atop  : axi::axi_pkg::atop_t  ,
+        user  : axi_user_t            ,
+    }
+
+    struct floo_axi_aw_flit_t {
+        hdr    : hdr_t                                                                        ,
+        payload: axi_aw_chan_t                                                                ,
+        rsvd   : logic        <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiAw)>,
+    }
+
+    struct floo_axi_w_flit_t {
+        hdr    : hdr_t                                                                      ,
+        payload: axi_w_chan_t                                                               ,
+        rsvd   : logic       <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiW)>,
+    }
+
+    struct floo_axi_ar_flit_t {
+        hdr    : hdr_t                                                                        ,
+        payload: axi_ar_chan_t                                                                ,
+        rsvd   : logic        <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiAr)>,
+    }
+
+    type floo_req_payload_t = logic<floo_pkg::get_max_axi_payload_bits(AxiCfg, floo_pkg::floo_chan_e::FlooReq)>;
+
+    struct floo_req_generic_flit_t {
+        hdr    : hdr_t             ,
+        payload: floo_req_payload_t,
+    }
+
+    struct floo_axi_b_flit_t {
+        hdr    : hdr_t                                                                      ,
+        payload: axi_b_chan_t                                                               ,
+        rsvd   : logic       <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiB)>,
+    }
+
+    struct floo_axi_r_flit_t {
+        hdr    : hdr_t                                                                      ,
+        payload: axi_r_chan_t                                                               ,
+        rsvd   : logic       <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiR)>,
+    }
+
+    type floo_rsp_payload_t = logic<floo_pkg::get_max_axi_payload_bits(AxiCfg, floo_pkg::floo_chan_e::FlooRsp)>;
+
+    struct floo_rsp_generic_flit_t {
+        hdr    : hdr_t             ,
+        payload: floo_rsp_payload_t,
+    }
+
+    union floo_req_chan_t {
+        axi_aw : floo_axi_aw_flit_t     ,
+        axi_w  : floo_axi_w_flit_t      ,
+        axi_ar : floo_axi_ar_flit_t     ,
+        generic: floo_req_generic_flit_t,
+    }
+
+    union floo_rsp_chan_t {
+        axi_b  : floo_axi_b_flit_t      ,
+        axi_r  : floo_axi_r_flit_t      ,
+        generic: floo_rsp_generic_flit_t,
+    }
+
+    type user_mask_t = axi_addr_t;
+
+    var axi_req_in     : axi_req_t  ;
+    var axi_rsp_out    : axi_rsp_t  ;
+    var axi_req_in_mask: user_mask_t;
+
+    var axi_aw_queue          : axi_aw_chan_t;
+    var axi_ar_queue          : axi_ar_chan_t;
+    var axi_aw_queue_valid_out: logic        ;
+    var axi_aw_queue_ready_in : logic        ;
+    var axi_ar_queue_valid_out: logic        ;
+    var axi_ar_queue_ready_in : logic        ;
+    var axi_mask_queue        : user_mask_t  ;
+
+    var floo_req_arb_in     : floo_req_chan_t<2>;
+    var floo_rsp_arb_in     : floo_rsp_chan_t<2>;
+    var floo_req_arb_req_in : logic          <2>;
+    var floo_req_arb_gnt_out: logic          <2>;
+    var floo_rsp_arb_req_in : logic          <2>;
+    var floo_rsp_arb_gnt_out: logic          <2>;
+
+    var floo_req_in       : floo_req_chan_t                ;
+    var floo_rsp_in       : floo_rsp_chan_t                ;
+    var floo_req_in_valid : logic                          ;
+    var floo_rsp_in_valid : logic                          ;
+    var floo_req_out_ready: logic                          ;
+    var floo_rsp_out_ready: logic                          ;
+    var axi_valid_in      : logic          <NumAxiChannels>;
+    var axi_ready_out     : logic          <NumAxiChannels>;
+
+    var floo_axi_aw: floo_axi_aw_flit_t;
+    var floo_axi_w : floo_axi_w_flit_t ;
+    var floo_axi_ar: floo_axi_ar_flit_t;
+    var floo_axi_b : floo_axi_b_flit_t ;
+    var floo_axi_r : floo_axi_r_flit_t ;
+
+    var axi_unpack_aw     : axi_aw_chan_t          ;
+    var axi_unpack_ar     : axi_ar_chan_t          ;
+    var axi_unpack_w      : axi_w_chan_t           ;
+    var axi_unpack_b      : axi_b_chan_t           ;
+    var axi_unpack_r      : axi_r_chan_t           ;
+    var unpack_req_generic: floo_req_generic_flit_t;
+    var unpack_rsp_generic: floo_rsp_generic_flit_t;
+
+    var meta_buf_req_in : axi_req_t    ;
+    var meta_buf_rsp_out: axi_rsp_t    ;
+    var meta_buf_req_out: axi_out_req_t;
+    var meta_buf_rsp_in : axi_out_rsp_t;
+
+    enum aw_w_sel_e: logic {
+        SelAw,
+        SelW,
+    }
+    var aw_w_sel_q: aw_w_sel_e;
+    var aw_w_sel_d: aw_w_sel_e;
+
+    struct meta_buf_t {
+        id : axi_in_id_t,
+        hdr: hdr_t      ,
+    }
+
+    var dst_id       : dst_t<NumAxiChannels>;
+    var axi_aw_id_q  : dst_t                ;
+    var mcast_mask   : id_t <NumAxiChannels>;
+    var axi_aw_mask_q: id_t                 ;
+    var id_out       : id_t <NumAxiChannels>;
+    var mask_id      : id_t <NumAxiChannels>;
+
+    var aw_out_hdr_in : meta_buf_t;
+    var aw_out_hdr_out: meta_buf_t;
+    var ar_out_hdr_in : meta_buf_t;
+    var ar_out_hdr_out: meta_buf_t;
+
+    if ChimneyCfg.EnMgrPort :gen_sbr_port {
+        assign axi_req_in.aw.id      = axi_in_req_i.aw.id;
+        assign axi_req_in.aw.addr    = axi_in_req_i.aw.addr;
+        assign axi_req_in.aw.len     = axi_in_req_i.aw.len;
+        assign axi_req_in.aw.size    = axi_in_req_i.aw.size;
+        assign axi_req_in.aw.burst   = axi_in_req_i.aw.burst;
+        assign axi_req_in.aw.lock    = axi_in_req_i.aw.lock;
+        assign axi_req_in.aw.cache   = axi_in_req_i.aw.cache;
+        assign axi_req_in.aw.prot    = axi_in_req_i.aw.prot;
+        assign axi_req_in.aw.qos     = axi_in_req_i.aw.qos;
+        assign axi_req_in.aw.region  = axi_in_req_i.aw.region;
+        assign axi_req_in.aw.atop    = axi_in_req_i.aw.atop;
+        assign axi_req_in.aw.user    = axi_in_req_i.aw.user;
+        assign axi_req_in.aw_valid   = axi_in_req_i.aw_valid;
+        assign axi_req_in.w.data     = axi_in_req_i.w.data;
+        assign axi_req_in.w.strb     = axi_in_req_i.w.strb;
+        assign axi_req_in.w.last     = axi_in_req_i.w.last;
+        assign axi_req_in.w.user     = axi_in_req_i.w.user;
+        assign axi_req_in.w_valid    = axi_in_req_i.w_valid;
+        assign axi_req_in.b_ready    = axi_in_req_i.b_ready;
+        assign axi_req_in.ar.id      = axi_in_req_i.ar.id;
+        assign axi_req_in.ar.addr    = axi_in_req_i.ar.addr;
+        assign axi_req_in.ar.len     = axi_in_req_i.ar.len;
+        assign axi_req_in.ar.size    = axi_in_req_i.ar.size;
+        assign axi_req_in.ar.burst   = axi_in_req_i.ar.burst;
+        assign axi_req_in.ar.lock    = axi_in_req_i.ar.lock;
+        assign axi_req_in.ar.cache   = axi_in_req_i.ar.cache;
+        assign axi_req_in.ar.prot    = axi_in_req_i.ar.prot;
+        assign axi_req_in.ar.qos     = axi_in_req_i.ar.qos;
+        assign axi_req_in.ar.region  = axi_in_req_i.ar.region;
+        assign axi_req_in.ar.user    = axi_in_req_i.ar.user;
+        assign axi_req_in.ar_valid   = axi_in_req_i.ar_valid;
+        assign axi_req_in.r_ready    = axi_in_req_i.r_ready;
+        assign axi_in_rsp_o.aw_ready = axi_rsp_out.aw_ready;
+        assign axi_in_rsp_o.ar_ready = axi_rsp_out.ar_ready;
+        assign axi_in_rsp_o.w_ready  = axi_rsp_out.w_ready;
+        assign axi_in_rsp_o.b_valid  = axi_rsp_out.b_valid;
+        assign axi_in_rsp_o.b.id     = axi_rsp_out.b.id;
+        assign axi_in_rsp_o.b.resp   = axi_rsp_out.b.resp;
+        assign axi_in_rsp_o.b.user   = axi_rsp_out.b.user;
+        assign axi_in_rsp_o.r_valid  = axi_rsp_out.r_valid;
+        assign axi_in_rsp_o.r.id     = axi_rsp_out.r.id;
+        assign axi_in_rsp_o.r.data   = axi_rsp_out.r.data;
+        assign axi_in_rsp_o.r.resp   = axi_rsp_out.r.resp;
+        assign axi_in_rsp_o.r.last   = axi_rsp_out.r.last;
+        assign axi_in_rsp_o.r.user   = axi_rsp_out.r.user;
+
+        if en_narrow_collective(CollectOpCfg) :gen_mask {
+            var user: user_struct_t;
+            assign user            = axi_in_req_i.aw.user;
+            assign axi_req_in_mask = user.mcast_mask;
+        } else :gen_no_mask {
+            assign axi_req_in_mask = '0;
+        }
+
+        if ChimneyCfg.CutAx :gen_ax_cuts {
+            inst i_aw_queue: common_cells::cc_spill_register #(
+                data_t: axi_aw_chan_t,
+            ) (
+                clk_i                          ,
+                rst_ni                         ,
+                clr_i  : 1'b0                  ,
+                data_i : axi_in_req_i.aw       ,
+                valid_i: axi_in_req_i.aw_valid ,
+                ready_o: axi_rsp_out.aw_ready  ,
+                data_o : axi_aw_queue          ,
+                valid_o: axi_aw_queue_valid_out,
+                ready_i: axi_aw_queue_ready_in ,
+            );
+
+            inst i_ar_queue: common_cells::cc_spill_register #(
+                data_t: axi_ar_chan_t,
+            ) (
+                clk_i                          ,
+                rst_ni                         ,
+                clr_i  : 1'b0                  ,
+                data_i : axi_in_req_i.ar       ,
+                valid_i: axi_in_req_i.ar_valid ,
+                ready_o: axi_rsp_out.ar_ready  ,
+                data_o : axi_ar_queue          ,
+                valid_o: axi_ar_queue_valid_out,
+                ready_i: axi_ar_queue_ready_in ,
+            );
+            if en_narrow_collective(CollectOpCfg) :gen_mask_cuts {
+                inst i_usermask_queue: common_cells::cc_spill_register #(
+                    data_t: logic<AxiCfg.UserWidth>,
+                ) (
+                    clk_i                         ,
+                    rst_ni                        ,
+                    clr_i  : 1'b0                 ,
+                    data_i : axi_req_in_mask      ,
+                    valid_i: axi_req_in.aw_valid  ,
+                    ready_o: _                    ,
+                    data_o : axi_mask_queue       ,
+                    valid_o: _                    ,
+                    ready_i: axi_aw_queue_ready_in,
+                );
+            } else :gen_no_mask_cuts {
+                assign axi_mask_queue = '0;
+            }
+        } else :gen_no_ax_cuts {
+            assign axi_aw_queue           = axi_in_req_i.aw;
+            assign axi_aw_queue_valid_out = axi_in_req_i.aw_valid;
+            assign axi_rsp_out.aw_ready   = axi_aw_queue_ready_in;
+            assign axi_ar_queue           = axi_in_req_i.ar;
+            assign axi_ar_queue_valid_out = axi_in_req_i.ar_valid;
+            assign axi_rsp_out.ar_ready   = axi_ar_queue_ready_in;
+            assign axi_mask_queue         = axi_req_in_mask;
+        }
+    } else :gen_err_slv_port {
+        inst i_axi_err_slv: axi::axi_err_slv #(
+            AxiIdWidth: AxiCfg.InIdWidth,
+            ATOPs     : AtopSupport     ,
+            axi_req_t : axi_in_req_t    ,
+            axi_resp_t: axi_in_rsp_t    ,
+        ) (
+            clk_i     : clk_i       ,
+            rst_ni    : rst_ni      ,
+            slv_req_i : axi_in_req_i,
+            slv_resp_o: axi_in_rsp_o,
+        );
+        assign axi_req_in             = '0;
+        assign axi_aw_queue           = '0;
+        assign axi_ar_queue           = '0;
+        assign axi_aw_queue_valid_out = 1'b0;
+        assign axi_ar_queue_valid_out = 1'b0;
+        assign axi_mask_queue         = '0;
+    }
+
+    if ChimneyCfg.CutRsp :gen_rsp_cuts {
+        inst i_data_req_arb: common_cells::cc_spill_register #(
+            data_t: floo_req_chan_t,
+        ) (
+            clk_i  : clk_i             ,
+            rst_ni : rst_ni            ,
+            clr_i  : 1'b0              ,
+            data_i : floo_req_i.req    ,
+            valid_i: floo_req_i.valid  ,
+            ready_o: floo_req_o.ready  ,
+            data_o : floo_req_in       ,
+            valid_o: floo_req_in_valid ,
+            ready_i: floo_req_out_ready,
+        );
+
+        inst i_data_rsp_arb: common_cells::cc_spill_register #(
+            data_t: floo_rsp_chan_t,
+        ) (
+            clk_i  : clk_i             ,
+            rst_ni : rst_ni            ,
+            clr_i  : 1'b0              ,
+            data_i : floo_rsp_i.rsp    ,
+            valid_i: floo_rsp_i.valid  ,
+            ready_o: floo_rsp_o.ready  ,
+            data_o : floo_rsp_in       ,
+            valid_o: floo_rsp_in_valid ,
+            ready_i: floo_rsp_out_ready,
+        );
+    } else :gen_no_rsp_cuts {
+        assign floo_req_in       = floo_req_i.req;
+        assign floo_req_in_valid = floo_req_i.valid;
+        assign floo_req_o.ready  = floo_req_out_ready;
+        assign floo_rsp_in       = floo_rsp_i.rsp;
+        assign floo_rsp_in_valid = floo_rsp_i.valid;
+        assign floo_rsp_o.ready  = floo_rsp_out_ready;
+    }
+
+    var aw_out_queue_valid: logic            ;
+    var aw_out_queue_ready: logic            ;
+    var axi_aw_queue_out  : axi_out_aw_chan_t;
+    var axi_aw_queue_in   : axi_out_aw_chan_t;
+
+    assign axi_aw_queue_in.id     = meta_buf_req_out.aw.id;
+    assign axi_aw_queue_in.addr   = meta_buf_req_out.aw.addr;
+    assign axi_aw_queue_in.len    = meta_buf_req_out.aw.len;
+    assign axi_aw_queue_in.size   = meta_buf_req_out.aw.size;
+    assign axi_aw_queue_in.burst  = meta_buf_req_out.aw.burst;
+    assign axi_aw_queue_in.lock   = meta_buf_req_out.aw.lock;
+    assign axi_aw_queue_in.cache  = meta_buf_req_out.aw.cache;
+    assign axi_aw_queue_in.prot   = meta_buf_req_out.aw.prot;
+    assign axi_aw_queue_in.qos    = meta_buf_req_out.aw.qos;
+    assign axi_aw_queue_in.region = meta_buf_req_out.aw.region;
+    assign axi_aw_queue_in.atop   = meta_buf_req_out.aw.atop;
+    assign axi_aw_queue_in.user   = meta_buf_req_out.aw.user;
+
+    inst i_aw_out_queue: common_cells::cc_spill_register #(
+        data_t: axi_out_aw_chan_t,
+    ) (
+        clk_i  : clk_i                    ,
+        rst_ni : rst_ni                   ,
+        clr_i  : 1'b0                     ,
+        valid_i: meta_buf_req_out.aw_valid,
+        ready_o: aw_out_queue_ready       ,
+        data_i : axi_aw_queue_in          ,
+        valid_o: aw_out_queue_valid       ,
+        ready_i: axi_out_rsp_i.aw_ready   ,
+        data_o : axi_aw_queue_out         ,
+    );
+
+    always_comb {
+        axi_out_req_o            = meta_buf_req_out;
+        axi_out_req_o.aw_valid   = aw_out_queue_valid;
+        axi_out_req_o.aw.id      = axi_aw_queue_out.id;
+        axi_out_req_o.aw.addr    = axi_aw_queue_out.addr;
+        axi_out_req_o.aw.len     = axi_aw_queue_out.len;
+        axi_out_req_o.aw.size    = axi_aw_queue_out.size;
+        axi_out_req_o.aw.burst   = axi_aw_queue_out.burst;
+        axi_out_req_o.aw.lock    = axi_aw_queue_out.lock;
+        axi_out_req_o.aw.cache   = axi_aw_queue_out.cache;
+        axi_out_req_o.aw.prot    = axi_aw_queue_out.prot;
+        axi_out_req_o.aw.qos     = axi_aw_queue_out.qos;
+        axi_out_req_o.aw.region  = axi_aw_queue_out.region;
+        axi_out_req_o.aw.atop    = axi_aw_queue_out.atop;
+        axi_out_req_o.aw.user    = axi_aw_queue_out.user;
+        meta_buf_rsp_in          = axi_out_rsp_i;
+        meta_buf_rsp_in.aw_ready = aw_out_queue_ready;
+    }
+
+    var axi_b_rob_out   : axi_b_chan_t;
+    var axi_b_rob_in    : axi_b_chan_t;
+    var aw_rob_req_out  : logic       ;
+    var aw_rob_idx_out  : rob_idx_t   ;
+    var aw_rob_valid_in : logic       ;
+    var aw_rob_ready_out: logic       ;
+    var aw_rob_valid_out: logic       ;
+    var aw_rob_ready_in : logic       ;
+    var b_rob_valid_in  : logic       ;
+    var b_rob_ready_out : logic       ;
+    var b_rob_valid_out : logic       ;
+    var b_rob_ready_in  : logic       ;
+
+    var axi_r_rob_out   : axi_r_chan_t;
+    var axi_r_rob_in    : axi_r_chan_t;
+    var ar_rob_req_out  : logic       ;
+    var ar_rob_idx_out  : rob_idx_t   ;
+    var ar_rob_valid_out: logic       ;
+    var ar_rob_ready_in : logic       ;
+    var r_rob_valid_in  : logic       ;
+    var r_rob_ready_out : logic       ;
+    var r_rob_valid_out : logic       ;
+    var r_rob_ready_in  : logic       ;
+
+    if AtopSupport :gen_atop_support {
+        assign aw_rob_valid_in       = axi_aw_queue_valid_out && (axi_aw_queue.atop == axi::axi_pkg::ATOP_NONE);
+        assign axi_aw_queue_ready_in = if (axi_aw_queue.atop == axi::axi_pkg::ATOP_NONE) ?
+            aw_rob_ready_out
+        :
+            aw_rob_ready_in
+        ;
+    } else :gen_no_atop_support {
+        assign aw_rob_valid_in       = axi_aw_queue_valid_out;
+        assign axi_aw_queue_ready_in = aw_rob_ready_out;
+    }
+
+    inst i_b_rob: floo_rob_wrapper #(
+        RoBType       : ChimneyCfg.BRoBType    ,
+        RoBSize       : ChimneyCfg.BRoBSize    ,
+        MaxRoTxnsPerId: ChimneyCfg.MaxTxnsPerId,
+        OnlyMetaData  : 1'b1                   ,
+        ax_len_t      : axi::axi_pkg::len_t    ,
+        ax_id_t       : axi_in_id_t            ,
+        rsp_chan_t    : axi_b_chan_t           ,
+        rsp_meta_t    : axi_b_chan_t           ,
+        rob_idx_t     : rob_idx_t              ,
+        dest_t        : id_t                   ,
+        sram_cfg_t    : sram_cfg_t             ,
+    ) (
+        clk_i                                       ,
+        rst_ni                                      ,
+        sram_cfg_i                                  ,
+        ax_valid_i   : aw_rob_valid_in              ,
+        ax_ready_o   : aw_rob_ready_out             ,
+        ax_len_i     : '0                           ,
+        ax_id_i      : axi_aw_queue.id              ,
+        ax_dest_i    : id_out[AxiAw]                ,
+        ax_valid_o   : aw_rob_valid_out             ,
+        ax_ready_i   : aw_rob_ready_in              ,
+        ax_rob_req_o : aw_rob_req_out               ,
+        ax_rob_idx_o : aw_rob_idx_out               ,
+        rsp_valid_i  : b_rob_valid_in               ,
+        rsp_ready_o  : b_rob_ready_out              ,
+        rsp_i        : axi_b_rob_in                 ,
+        rsp_rob_req_i: floo_rsp_in.axi_b.hdr.rob_req,
+        rsp_rob_idx_i: floo_rsp_in.axi_b.hdr.rob_idx,
+        rsp_last_i   : 1'b1                         ,
+        rsp_valid_o  : b_rob_valid_out              ,
+        rsp_ready_i  : b_rob_ready_in               ,
+        rsp_o        : axi_b_rob_out                ,
+    );
+
+    struct r_rob_meta_t {
+        id  : axi_in_id_t         ,
+        user: axi_user_t          ,
+        resp: axi::axi_pkg::resp_t,
+        last: logic               ,
+    }
+
+    inst i_r_rob: floo_rob_wrapper #(
+        RoBType       : ChimneyCfg.RRoBType    ,
+        RoBSize       : ChimneyCfg.RRoBSize    ,
+        MaxRoTxnsPerId: ChimneyCfg.MaxTxnsPerId,
+        OnlyMetaData  : 1'b0                   ,
+        ax_len_t      : axi::axi_pkg::len_t    ,
+        ax_id_t       : axi_in_id_t            ,
+        rsp_chan_t    : axi_r_chan_t           ,
+        rsp_data_t    : axi_data_t             ,
+        rsp_meta_t    : r_rob_meta_t           ,
+        rob_idx_t     : rob_idx_t              ,
+        dest_t        : id_t                   ,
+        sram_cfg_t    : sram_cfg_t             ,
+    ) (
+        clk_i                                        ,
+        rst_ni                                       ,
+        sram_cfg_i                                   ,
+        ax_valid_i   : axi_ar_queue_valid_out        ,
+        ax_ready_o   : axi_ar_queue_ready_in         ,
+        ax_len_i     : axi_ar_queue.len              ,
+        ax_id_i      : axi_ar_queue.id               ,
+        ax_dest_i    : id_out[AxiAr]                 ,
+        ax_valid_o   : ar_rob_valid_out              ,
+        ax_ready_i   : ar_rob_ready_in               ,
+        ax_rob_req_o : ar_rob_req_out                ,
+        ax_rob_idx_o : ar_rob_idx_out                ,
+        rsp_valid_i  : r_rob_valid_in                ,
+        rsp_ready_o  : r_rob_ready_out               ,
+        rsp_i        : axi_r_rob_in                  ,
+        rsp_rob_req_i: floo_rsp_in.axi_r.hdr.rob_req ,
+        rsp_rob_idx_i: floo_rsp_in.axi_r.hdr.rob_idx ,
+        rsp_last_i   : floo_rsp_in.axi_r.payload.last,
+        rsp_valid_o  : r_rob_valid_out               ,
+        rsp_ready_i  : r_rob_ready_in                ,
+        rsp_o        : axi_r_rob_out                 ,
+    );
+
+    var axi_req_addr  : axi_addr_t <NumAxiChannels>;
+    var axi_rsp_src_id: id_t       <NumAxiChannels>;
+    var axi_req_user  : user_mask_t<NumAxiChannels>;
+    var x_mask_sel    : mask_sel_t <NumAxiChannels>;
+    var y_mask_sel    : mask_sel_t <NumAxiChannels>;
+
+    assign axi_req_addr[AxiAw] = axi_aw_queue.addr;
+    assign axi_req_addr[AxiAr] = axi_ar_queue.addr;
+
+    assign axi_rsp_src_id[AxiB] = aw_out_hdr_out.hdr.src_id;
+    assign axi_rsp_src_id[AxiR] = ar_out_hdr_out.hdr.src_id;
+
+    assign axi_req_user[AxiAw] = axi_mask_queue;
+    assign axi_req_user[AxiAr] = '0;
+
+    for ch in 0..NumAxiChannels :gen_route {
+        const Ch: axi_ch_e = ch as axi_ch_e;
+
+        if Ch == AxiAw || Ch == AxiAr :gen_req_route {
+            var axi_req_valid: logic;
+            assign axi_req_valid = if (Ch == AxiAw) ?
+                axi_aw_queue_valid_out
+            : if (Ch == AxiAr) ?
+                axi_ar_queue_valid_out
+            :
+                1'b0
+            ;
+
+            inst i_floo_id_translation: floo_id_translation #(
+                RouteCfg   : RouteCfg  ,
+                Sam        : Sam       ,
+                sam_idx_t  : sam_idx_t ,
+                id_t       : id_t      ,
+                addr_t     : axi_addr_t,
+                addr_rule_t: sam_rule_t,
+                mask_sel_t : mask_sel_t,
+            ) (
+                clk_i                          ,
+                rst_ni                         ,
+                valid_i      : axi_req_valid   ,
+                addr_i       : axi_req_addr[ch],
+                id_o         : id_out[ch]      ,
+                mask_addr_x_o: x_mask_sel[ch]  ,
+                mask_addr_y_o: y_mask_sel[ch]  ,
+            );
+        } else if (Ch == AxiB || Ch == AxiR) :gen_rsp_route {
+            assign id_out[ch] = axi_rsp_src_id[ch];
+        } else if Ch == AxiW :gen_w_route {
+            assign id_out[ch] = axi_aw_id_q;
+        }
+
+        if RouteCfg.RouteAlgo == floo_pkg::route_algo_e::SourceRouting :gen_dst_srcroute {
+            assign dst_id[ch] = route_table_i[id_out[ch]];
+        } else :gen_no_dst_srcroute {
+            assign dst_id[ch] = id_out[ch];
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            axi_aw_id_q = '0;
+        } else if axi_aw_queue_valid_out && axi_aw_queue_ready_in {
+            axi_aw_id_q = id_out[AxiAw];
+        }
+    }
+
+    if en_narrow_collective(CollectOpCfg) :gen_mcast {
+        const AddrWidth  : u32                        = $bits(axi_addr_t);
+        var   x_addr_mask: axi_addr_t<NumAxiChannels>;
+        var   y_addr_mask: axi_addr_t<NumAxiChannels>;
+
+        for ch in 0..NumAxiChannels :gen_mcast_id_mask {
+            const Ch: axi_ch_e = ch as axi_ch_e;
+            if Ch == AxiAw :gen_req_mcast_id_mask {
+                if RouteCfg.UseIdTable && RouteCfg.RouteAlgo == floo_pkg::route_algo_e::XYRouting :gen_mcast_idtable {
+                    assign x_addr_mask[ch]     = (({1'b1 repeat AddrWidth} >> (AddrWidth - x_mask_sel[ch].len))
+                        << x_mask_sel[ch].offset);
+                    assign y_addr_mask[ch]     = (({1'b1 repeat AddrWidth} >> (AddrWidth - y_mask_sel[ch].len))
+                        << y_mask_sel[ch].offset);
+                    assign mask_id[ch].x       = (axi_req_user[ch] & x_addr_mask[ch]) >> x_mask_sel[ch].offset;
+                    assign mask_id[ch].y       = (axi_req_user[ch] & y_addr_mask[ch]) >> y_mask_sel[ch].offset;
+                    assign mask_id[ch].port_id = '0;
+                } else if RouteCfg.RouteAlgo == floo_pkg::route_algo_e::XYRouting :gen_mcast_noidtable {
+                    assign mask_id[ch].x       = axi_req_user[ch][RouteCfg.XYAddrOffsetX+:$bits(id_out[ch].x)];
+                    assign mask_id[ch].y       = axi_req_user[ch][RouteCfg.XYAddrOffsetY+:$bits(id_out[ch].y)];
+                    assign mask_id[ch].port_id = '0;
+                } else :gen_mcast_nosupported {
+                    assign mask_id[ch] = '0;
+                }
+            }
+        }
+
+        assign mcast_mask[AxiAw] = mask_id[AxiAw];
+        assign mcast_mask[AxiAr] = '0;
+        assign mcast_mask[AxiW]  = axi_aw_mask_q;
+        assign mcast_mask[AxiR]  = ar_out_hdr_out.hdr.collective_mask;
+        assign mcast_mask[AxiB]  = aw_out_hdr_out.hdr.collective_mask;
+
+        always_ff (clk_i, rst_ni) {
+            if_reset {
+                axi_aw_mask_q = '0;
+            } else if axi_aw_queue_valid_out && axi_aw_queue_ready_in {
+                axi_aw_mask_q = mcast_mask[AxiAw];
+            }
+        }
+    } else :gen_no_mcast_mask {
+        assign mcast_mask = '0;
+    }
+
+    always_comb {
+        floo_axi_aw                     = '0;
+        floo_axi_aw.hdr.rob_req         = aw_rob_req_out;
+        floo_axi_aw.hdr.rob_idx         = aw_rob_idx_out;
+        floo_axi_aw.hdr.dst_id          = dst_id[AxiAw];
+        floo_axi_aw.hdr.collective_mask = mcast_mask[AxiAw];
+        floo_axi_aw.hdr.src_id          = id_i;
+        floo_axi_aw.hdr.last            = 1'b0;
+        floo_axi_aw.hdr.axi_ch          = AxiAw;
+        floo_axi_aw.hdr.atop            = axi_aw_queue.atop != axi::axi_pkg::ATOP_NONE;
+        floo_axi_aw.payload             = axi_aw_queue;
+        floo_axi_aw.hdr.collective_op   = if (mcast_mask[AxiAw] != '0) ? Multicast : Unicast;
+    }
+
+    always_comb {
+        floo_axi_w                     = '0;
+        floo_axi_w.hdr.rob_req         = aw_rob_req_out;
+        floo_axi_w.hdr.rob_idx         = aw_rob_idx_out;
+        floo_axi_w.hdr.dst_id          = dst_id[AxiW];
+        floo_axi_w.hdr.collective_mask = mcast_mask[AxiW];
+        floo_axi_w.hdr.src_id          = id_i;
+        floo_axi_w.hdr.last            = axi_req_in.w.last;
+        floo_axi_w.hdr.axi_ch          = AxiW;
+        floo_axi_w.payload             = axi_req_in.w;
+        floo_axi_w.hdr.collective_op   = if (mcast_mask[AxiW] != '0) ? Multicast : Unicast;
+    }
+
+    always_comb {
+        floo_axi_ar                     = '0;
+        floo_axi_ar.hdr.rob_req         = ar_rob_req_out;
+        floo_axi_ar.hdr.rob_idx         = ar_rob_idx_out;
+        floo_axi_ar.hdr.dst_id          = dst_id[AxiAr];
+        floo_axi_ar.hdr.collective_mask = mcast_mask[AxiAr];
+        floo_axi_ar.hdr.src_id          = id_i;
+        floo_axi_ar.hdr.last            = 1'b1;
+        floo_axi_ar.hdr.axi_ch          = AxiAr;
+        floo_axi_ar.payload             = axi_ar_queue;
+        floo_axi_ar.hdr.collective_op   = '0;
+    }
+
+    always_comb {
+        floo_axi_b                     = '0;
+        floo_axi_b.hdr.rob_req         = aw_out_hdr_out.hdr.rob_req;
+        floo_axi_b.hdr.rob_idx         = aw_out_hdr_out.hdr.rob_idx;
+        floo_axi_b.hdr.dst_id          = dst_id[AxiB];
+        floo_axi_b.hdr.collective_mask = mcast_mask[AxiB];
+        floo_axi_b.hdr.src_id          = id_i;
+        floo_axi_b.hdr.last            = 1'b1;
+        floo_axi_b.hdr.axi_ch          = AxiB;
+        floo_axi_b.hdr.atop            = aw_out_hdr_out.hdr.atop;
+        floo_axi_b.payload             = meta_buf_rsp_out.b;
+        floo_axi_b.payload.id          = aw_out_hdr_out.id;
+        floo_axi_b.hdr.collective_op   = if (aw_out_hdr_out.hdr.collective_op == Multicast) ? CollectB : Unicast;
+    }
+
+    always_comb {
+        floo_axi_r                     = '0;
+        floo_axi_r.hdr.rob_req         = ar_out_hdr_out.hdr.rob_req;
+        floo_axi_r.hdr.rob_idx         = ar_out_hdr_out.hdr.rob_idx;
+        floo_axi_r.hdr.dst_id          = dst_id[AxiR];
+        floo_axi_r.hdr.collective_mask = mcast_mask[AxiR];
+        floo_axi_r.hdr.src_id          = id_i;
+        floo_axi_r.hdr.last            = 1'b1;
+        floo_axi_r.hdr.axi_ch          = AxiR;
+        floo_axi_r.hdr.atop            = ar_out_hdr_out.hdr.atop;
+        floo_axi_r.payload             = meta_buf_rsp_out.r;
+        floo_axi_r.payload.id          = ar_out_hdr_out.id;
+        floo_axi_r.hdr.collective_op   = '0;
+    }
+
+    always_comb {
+        aw_w_sel_d = aw_w_sel_q;
+        if axi_aw_queue_valid_out && axi_aw_queue_ready_in {
+            aw_w_sel_d = aw_w_sel_e::SelW;
+        }
+        if axi_req_in.w_valid && axi_rsp_out.w_ready && axi_req_in.w.last {
+            aw_w_sel_d = aw_w_sel_e::SelAw;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            aw_w_sel_q = aw_w_sel_e::SelAw;
+        } else {
+            aw_w_sel_q = aw_w_sel_d;
+        }
+    }
+
+    assign floo_req_arb_req_in[1] = (aw_w_sel_q == aw_w_sel_e::SelAw)
+        && (aw_rob_valid_out || ((axi_aw_queue.atop != axi::axi_pkg::ATOP_NONE) && axi_aw_queue_valid_out))
+        || (aw_w_sel_q == aw_w_sel_e::SelW) && axi_req_in.w_valid;
+    assign floo_req_arb_req_in[0] = ar_rob_valid_out;
+    assign floo_rsp_arb_req_in[1] = meta_buf_rsp_out.b_valid;
+    assign floo_rsp_arb_req_in[0] = meta_buf_rsp_out.r_valid;
+
+    assign aw_rob_ready_in     = floo_req_arb_gnt_out[1] && (aw_w_sel_q == aw_w_sel_e::SelAw);
+    assign axi_rsp_out.w_ready = floo_req_arb_gnt_out[1] && (aw_w_sel_q == aw_w_sel_e::SelW);
+    assign ar_rob_ready_in     = floo_req_arb_gnt_out[0];
+
+    assign floo_req_arb_in[1] = if (aw_w_sel_q == aw_w_sel_e::SelAw) ? floo_axi_aw : floo_axi_w;
+    assign floo_req_arb_in[0] = floo_axi_ar;
+    assign floo_rsp_arb_in[1] = floo_axi_b;
+    assign floo_rsp_arb_in[0] = floo_axi_r;
+
+    var floo_req_arb_data : floo_req_generic_flit_t;
+    var floo_req_arb_valid: logic                  ;
+    var floo_req_arb_ready: logic                  ;
+
+    inst i_req_wormhole_arbiter: floo_wormhole_arbiter #(
+        NumRoutes: 2                      ,
+        flit_t   : floo_req_generic_flit_t,
+    ) (
+        clk_i  : clk_i               ,
+        rst_ni : rst_ni              ,
+        valid_i: floo_req_arb_req_in ,
+        data_i : floo_req_arb_in     ,
+        ready_o: floo_req_arb_gnt_out,
+        data_o : floo_req_arb_data   ,
+        ready_i: floo_req_arb_ready  ,
+        valid_o: floo_req_arb_valid  ,
+    );
+
+    inst i_req_out_cut: common_cells::cc_spill_register #(
+        data_t: floo_req_chan_t   ,
+        Bypass: !ChimneyCfg.CutOup,
+    ) (
+        clk_i                                        ,
+        rst_ni                                       ,
+        clr_i  : 1'b0                                ,
+        valid_i: floo_req_arb_valid                  ,
+        ready_o: floo_req_arb_ready                  ,
+        data_i : floo_req_arb_data as floo_req_chan_t,
+        valid_o: floo_req_o.valid                    ,
+        ready_i: floo_req_i.ready                    ,
+        data_o : floo_req_o.req                      ,
+    );
+
+    var floo_rsp_arb_data : floo_rsp_generic_flit_t;
+    var floo_rsp_arb_valid: logic                  ;
+    var floo_rsp_arb_ready: logic                  ;
+
+    inst i_rsp_wormhole_arbiter: floo_wormhole_arbiter #(
+        NumRoutes: 2                      ,
+        flit_t   : floo_rsp_generic_flit_t,
+    ) (
+        clk_i  : clk_i               ,
+        rst_ni : rst_ni              ,
+        valid_i: floo_rsp_arb_req_in ,
+        data_i : floo_rsp_arb_in     ,
+        ready_o: floo_rsp_arb_gnt_out,
+        data_o : floo_rsp_arb_data   ,
+        ready_i: floo_rsp_arb_ready  ,
+        valid_o: floo_rsp_arb_valid  ,
+    );
+
+    inst i_rsp_out_cut: common_cells::cc_spill_register #(
+        data_t: floo_rsp_chan_t   ,
+        Bypass: !ChimneyCfg.CutOup,
+    ) (
+        clk_i                                        ,
+        rst_ni                                       ,
+        clr_i  : 1'b0                                ,
+        valid_i: floo_rsp_arb_valid                  ,
+        ready_o: floo_rsp_arb_ready                  ,
+        data_i : floo_rsp_arb_data as floo_rsp_chan_t,
+        valid_o: floo_rsp_o.valid                    ,
+        ready_i: floo_rsp_i.ready                    ,
+        data_o : floo_rsp_o.rsp                      ,
+    );
+
+    var is_atop_b_rsp  : logic;
+    var is_atop_r_rsp  : logic;
+    var b_sel_atop     : logic;
+    var r_sel_atop     : logic;
+    var b_rob_pending_q: logic;
+    var r_rob_pending_q: logic;
+
+    assign is_atop_b_rsp = AtopSupport && axi_valid_in[AxiB] && unpack_rsp_generic.hdr.atop;
+    assign is_atop_r_rsp = AtopSupport && axi_valid_in[AxiR] && unpack_rsp_generic.hdr.atop;
+    assign b_sel_atop    = is_atop_b_rsp && !b_rob_pending_q;
+    assign r_sel_atop    = is_atop_r_rsp && !r_rob_pending_q;
+
+    assign axi_unpack_aw      = floo_req_in.axi_aw.payload;
+    assign axi_unpack_w       = floo_req_in.axi_w.payload;
+    assign axi_unpack_ar      = floo_req_in.axi_ar.payload;
+    assign axi_unpack_r       = floo_rsp_in.axi_r.payload;
+    assign axi_unpack_b       = floo_rsp_in.axi_b.payload;
+    assign unpack_req_generic = floo_req_in.generic;
+    assign unpack_rsp_generic = floo_rsp_in.generic;
+
+    assign axi_valid_in[AxiAw] = floo_req_in_valid && (unpack_req_generic.hdr.axi_ch == AxiAw);
+    assign axi_valid_in[AxiW]  = floo_req_in_valid && (unpack_req_generic.hdr.axi_ch == AxiW);
+    assign axi_valid_in[AxiAr] = floo_req_in_valid && (unpack_req_generic.hdr.axi_ch == AxiAr);
+    assign axi_valid_in[AxiB]  = ChimneyCfg.EnMgrPort && floo_rsp_in_valid && (unpack_rsp_generic.hdr.axi_ch == AxiB);
+    assign axi_valid_in[AxiR]  = ChimneyCfg.EnMgrPort && floo_rsp_in_valid && (unpack_rsp_generic.hdr.axi_ch == AxiR);
+
+    assign axi_ready_out[AxiAw] = meta_buf_rsp_out.aw_ready;
+    assign axi_ready_out[AxiW]  = meta_buf_rsp_out.w_ready;
+    assign axi_ready_out[AxiAr] = meta_buf_rsp_out.ar_ready;
+    assign axi_ready_out[AxiB]  = b_rob_ready_out || b_sel_atop && axi_req_in.b_ready;
+    assign axi_ready_out[AxiR]  = r_rob_ready_out || r_sel_atop && axi_req_in.r_ready;
+
+    assign floo_req_out_ready = axi_ready_out[unpack_req_generic.hdr.axi_ch];
+    assign floo_rsp_out_ready = axi_ready_out[unpack_rsp_generic.hdr.axi_ch];
+
+    assign meta_buf_req_in = axi_req_t'{
+        aw      : axi_unpack_aw          ,
+        aw_valid: axi_valid_in[AxiAw]    ,
+        w       : axi_unpack_w           ,
+        w_valid : axi_valid_in[AxiW]     ,
+        b_ready : floo_rsp_arb_gnt_out[1],
+        ar      : axi_unpack_ar          ,
+        ar_valid: axi_valid_in[AxiAr]    ,
+        r_ready : floo_rsp_arb_gnt_out[0],
+    };
+
+    assign b_rob_valid_in      = axi_valid_in[AxiB] && !is_atop_b_rsp;
+    assign r_rob_valid_in      = axi_valid_in[AxiR] && !is_atop_r_rsp;
+    assign axi_rsp_out.b_valid = b_rob_valid_out || is_atop_b_rsp;
+    assign axi_rsp_out.r_valid = r_rob_valid_out || is_atop_r_rsp;
+    assign b_rob_ready_in      = axi_req_in.b_ready && !b_sel_atop;
+    assign r_rob_ready_in      = axi_req_in.r_ready && !r_sel_atop;
+
+    assign axi_b_rob_in  = axi_unpack_b;
+    assign axi_r_rob_in  = axi_unpack_r;
+    assign axi_rsp_out.b = if (b_sel_atop) ? axi_unpack_b : axi_b_rob_out;
+    assign axi_rsp_out.r = if (r_sel_atop) ? axi_unpack_r : axi_r_rob_out;
+
+    var is_atop       : logic;
+    var atop_has_r_rsp: logic;
+    assign is_atop        = AtopSupport && axi_valid_in[AxiAw] && (axi_unpack_aw.atop != axi::axi_pkg::ATOP_NONE);
+    assign atop_has_r_rsp = AtopSupport && axi_valid_in[AxiAw] && axi_unpack_aw.atop[axi::axi_pkg::ATOP_R_RESP];
+
+    assign aw_out_hdr_in = meta_buf_t'{id: axi_unpack_aw.id, hdr: unpack_req_generic.hdr,};
+    assign ar_out_hdr_in = meta_buf_t'{
+        id : if (is_atop && atop_has_r_rsp) ? axi_unpack_aw.id : axi_unpack_ar.id,
+        hdr: unpack_req_generic.hdr                                              ,
+    };
+
+    if ChimneyCfg.EnSbrPort :gen_mgr_port {
+        inst i_floo_meta_buffer: floo_meta_buffer #(
+            InIdWidth    : AxiCfg.InIdWidth       ,
+            OutIdWidth   : AxiCfg.OutIdWidth      ,
+            MaxTxns      : ChimneyCfg.MaxTxns     ,
+            MaxUniqueIds : ChimneyCfg.MaxUniqueIds,
+            AtopSupport  : AtopSupport            ,
+            MaxAtomicTxns: MaxAtomicTxns          ,
+            Sam          : Sam                    ,
+            buf_t        : meta_buf_t             ,
+            axi_in_req_t : axi_req_t              ,
+            axi_in_rsp_t : axi_rsp_t              ,
+            axi_out_req_t: axi_out_req_t          ,
+            axi_out_rsp_t: axi_out_rsp_t          ,
+            RouteCfg     : RouteCfg               ,
+            addr_t       : axi_addr_t             ,
+            sam_rule_t   : sam_rule_t             ,
+            id_t         : id_t                   ,
+            sam_idx_t    : sam_idx_t              ,
+            mask_sel_t   : mask_sel_t             ,
+        ) (
+            clk_i                          ,
+            rst_ni                         ,
+            test_enable_i                  ,
+            id_i         : id_i            ,
+            axi_req_i    : meta_buf_req_in ,
+            axi_rsp_o    : meta_buf_rsp_out,
+            axi_req_o    : meta_buf_req_out,
+            axi_rsp_i    : meta_buf_rsp_in ,
+            aw_buf_i     : aw_out_hdr_in   ,
+            ar_buf_i     : ar_out_hdr_in   ,
+            r_buf_o      : ar_out_hdr_out  ,
+            b_buf_o      : aw_out_hdr_out  ,
+        );
+    } else :gen_no_mgr_port {
+        inst i_axi_err_slv: axi::axi_err_slv #(
+            AxiIdWidth: AxiCfg.InIdWidth,
+            ATOPs     : AtopSupport     ,
+            axi_req_t : axi_req_t       ,
+            axi_resp_t: axi_rsp_t       ,
+        ) (
+            clk_i     : clk_i           ,
+            rst_ni    : rst_ni          ,
+            slv_req_i : meta_buf_req_in ,
+            slv_resp_o: meta_buf_rsp_out,
+        );
+        assign meta_buf_req_out = '0;
+        assign ar_out_hdr_out   = '0;
+        assign aw_out_hdr_out   = '0;
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            b_rob_pending_q = '0;
+        } else {
+            b_rob_pending_q = b_rob_valid_out && !b_rob_ready_in && !is_atop_b_rsp;
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            r_rob_pending_q = '0;
+        } else {
+            r_rob_pending_q = r_rob_valid_out && !r_rob_ready_in && !is_atop_r_rsp;
+        }
+    }
+}

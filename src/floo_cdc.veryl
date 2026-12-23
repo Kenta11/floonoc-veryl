@@ -1,0 +1,44 @@
+// Copyright 2023 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Author: Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_cdc.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_cdc #(
+    param NumVirtChannels: u32  = 32'd1,
+    param NumPhysChannels: u32  = 32'd1,
+    param FifoLogDepth   : u32  = 32'd3,
+    param SyncStages     : u32  = 32'd2,
+    param flit_t         : type = logic,
+) (
+    src_clk_i  : input  'src clock ,
+    src_rst_ni : input  'src reset ,
+    src_valid_i: input  'src logic ,
+    src_ready_o: output 'src logic ,
+    src_data_i : input  'src flit_t,
+    dst_clk_i  : input  'dst clock ,
+    dst_rst_ni : input  'dst reset ,
+    dst_valid_o: output 'dst logic ,
+    dst_ready_i: input  'dst logic ,
+    dst_data_o : output 'dst flit_t,
+) {
+    unsafe (cdc) {
+        inst i_cdc_fifo_gray: common_cells::cc_cdc_fifo_gray #(
+            LogDepth  : FifoLogDepth,
+            SyncStages: SyncStages  ,
+            data_t    : flit_t      ,
+        ) (
+            src_rst_ni : src_rst_ni ,
+            src_clk_i  : src_clk_i  ,
+            src_data_i : src_data_i ,
+            src_valid_i: src_valid_i,
+            src_ready_o: src_ready_o,
+            dst_rst_ni : dst_rst_ni ,
+            dst_clk_i  : dst_clk_i  ,
+            dst_data_o : dst_data_o ,
+            dst_valid_o: dst_valid_o,
+            dst_ready_i: dst_ready_i,
+        );
+    }
+}

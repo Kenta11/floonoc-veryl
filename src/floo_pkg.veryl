@@ -1,0 +1,453 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Authors:
+// - Tim Fischer <fischeti@iis.ee.ethz.ch>
+// - Michael Rogenmoser <michaero@iis.ee.ethz.ch>
+// Ported to Veryl from hw/floo_pkg.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+package floo_pkg {
+    enum route_algo_e: logic<3> {
+        IdTable,
+        SourceRouting,
+        XYRouting,
+        YXRouting,
+        XYRoutingMirrored,
+        YXRoutingMirrored,
+    }
+
+    function is_dor_algo (
+        algo: input route_algo_e,
+    ) -> bit {
+        return algo == route_algo_e::XYRouting || algo == route_algo_e::YXRouting || algo
+            == route_algo_e::XYRoutingMirrored || algo == route_algo_e::YXRoutingMirrored;
+    }
+
+    function route_algo_req (
+        algo: input route_algo_e,
+    ) -> route_algo_e {
+        case algo {
+            route_algo_e::XYRoutingMirrored: return route_algo_e::XYRouting;
+            route_algo_e::YXRoutingMirrored: return route_algo_e::YXRouting;
+            default                        : return algo;
+        }
+    }
+
+    function route_algo_rsp (
+        algo: input route_algo_e,
+    ) -> route_algo_e {
+        case algo {
+            route_algo_e::XYRoutingMirrored: return route_algo_e::YXRouting;
+            route_algo_e::YXRoutingMirrored: return route_algo_e::XYRouting;
+            default                        : return algo;
+        }
+    }
+
+    enum route_direction_e: logic<3> {
+        North = 3'd0,
+        East = 3'd1,
+        South = 3'd2,
+        West = 3'd3,
+        Eject = 3'd4,
+        NumDirections,
+    }
+
+    enum rob_type_e: logic<2> {
+        NormalRoB,
+        SimpleRoB,
+        NoRoB,
+    }
+
+    enum axi_ch_e: logic<3> {
+        AxiAw = 3'd0,
+        AxiW = 3'd1,
+        AxiAr = 3'd2,
+        AxiB = 3'd3,
+        AxiR = 3'd4,
+        NumAxiChannels = 3'd5,
+    }
+
+    enum vc_impl_e: logic<2> {
+        VcNaive = 2'd0,
+        VcCredit = 2'd1,
+        VcPreemptValid = 2'd2,
+    }
+
+    enum vc_e: logic {
+        Read = 1'b1,
+        Write = 1'b0,
+    }
+
+    enum wide_rw_decouple_e: logic<2> {
+        None = 2'd0,
+        Vc = 2'd1,
+        Phys = 2'd2,
+    }
+
+    const NumReservedCollectOps: u32 = 6;
+
+    enum collect_reserved_op_e: logic<$clog2(NumReservedCollectOps)> {
+        Unicast = 'd0,
+        Multicast = 'd1,
+        LsbAnd = 'd2,
+        SelectAW = 'd3,
+        CollectB = 'd4,
+        SeqAW = 'd5,
+    }
+
+    enum nw_ch_e: logic<4> {
+        NarrowAw = 4'd0,
+        NarrowW = 4'd1,
+        NarrowAr = 4'd2,
+        WideAr = 4'd3,
+        NarrowB = 4'd4,
+        NarrowR = 4'd5,
+        WideB = 4'd6,
+        WideAw = 4'd7,
+        WideW = 4'd8,
+        WideR = 4'd9,
+        NumNWAxiChannels = 4'd10,
+    }
+
+    enum floo_chan_e: logic<2> {
+        FlooReq = 2'd0,
+        FlooRsp = 2'd1,
+        FlooWide = 2'd2,
+    }
+
+    struct axi_cfg_t {
+        AddrWidth : u32,
+        DataWidth : u32,
+        UserWidth : u32,
+        InIdWidth : u32,
+        OutIdWidth: u32,
+    }
+
+    struct collect_op_fe_cfg_t {
+        EnNarrowMulticast   : bit,
+        EnWideMulticast     : bit,
+        EnLsbAnd            : bit,
+        EnNarrowSeqReduction: bit,
+        EnWideSeqReduction  : bit,
+    }
+
+    struct collect_op_be_cfg_t {
+        EnMulticast         : bit,
+        EnLsbAnd            : bit,
+        EnNarrowSeqReduction: bit,
+        EnWideSeqReduction  : bit,
+        EnSelectAW          : bit,
+        EnCollectB          : bit,
+    }
+
+    struct reduction_cfg_t {
+        RdPipelineDepth: u32,
+        CutOffloadIntf : bit,
+    }
+
+    struct collective_cfg_t {
+        OpCfg     : collect_op_fe_cfg_t,
+        NarrRedCfg: reduction_cfg_t    ,
+        WideRedCfg: reduction_cfg_t    ,
+    }
+
+    struct route_cfg_t {
+        RouteAlgo    : route_algo_e    ,
+        UseIdTable   : bit             ,
+        XYAddrOffsetX: u32             ,
+        XYAddrOffsetY: u32             ,
+        IdAddrOffset : u32             ,
+        NumSamRules  : u32             ,
+        NumRoutes    : u32             ,
+        CollectiveCfg: collective_cfg_t,
+    }
+
+    struct chimney_cfg_t {
+        EnSbrPort   : bit       ,
+        EnMgrPort   : bit       ,
+        MaxTxns     : u32       ,
+        MaxUniqueIds: u32       ,
+        MaxTxnsPerId: u32       ,
+        BRoBType    : rob_type_e,
+        BRoBSize    : u32       ,
+        RRoBType    : rob_type_e,
+        RRoBSize    : u32       ,
+        CutAx       : bit       ,
+        CutRsp      : bit       ,
+        CutOup      : bit       ,
+    }
+
+    const CollectiveOpDefaultCfg: collect_op_fe_cfg_t = '0;
+
+    const CollectiveSupportDefaultCfg: collect_op_be_cfg_t = '0;
+
+    const RedDefaultCfg  : reduction_cfg_t = reduction_cfg_t'{RdPipelineDepth: 5, CutOffloadIntf: 1'b1};
+
+    const CollectiveDefaultCfg: collective_cfg_t = collective_cfg_t'{
+        OpCfg               : CollectiveOpDefaultCfg,
+        NarrRedCfg          : RedDefaultCfg         ,
+        WideRedCfg          : RedDefaultCfg
+    };
+
+    const ChimneyDefaultCfg: chimney_cfg_t = chimney_cfg_t'{
+        EnSbrPort        : 1'b1             ,
+        EnMgrPort        : 1'b1             ,
+        MaxTxns          : 32               ,
+        MaxUniqueIds     : 1                ,
+        MaxTxnsPerId     : 32               ,
+        BRoBType         : rob_type_e::NoRoB,
+        BRoBSize         : 0                ,
+        RRoBType         : rob_type_e::NoRoB,
+        RRoBSize         : 0                ,
+        CutAx            : 1'b0             ,
+        CutOup           : 1'b0             ,
+        CutRsp           : 1'b0
+    };
+
+    const RouteDefaultCfg: route_cfg_t = route_cfg_t'{
+        RouteAlgo      : route_algo_e::XYRouting,
+        UseIdTable     : 1'b0                   ,
+        XYAddrOffsetX  : 0                      ,
+        XYAddrOffsetY  : 0                      ,
+        IdAddrOffset   : 0                      ,
+        NumSamRules    : 0                      ,
+        NumRoutes      : 0                      ,
+        CollectiveCfg  : CollectiveDefaultCfg
+    };
+
+    function axi_chan_mapping (
+        ch: input axi_ch_e,
+    ) -> floo_chan_e {
+        if ch == axi_ch_e::AxiAw || ch == axi_ch_e::AxiW || ch == axi_ch_e::AxiAr {
+            return floo_chan_e::FlooReq;
+        } else {
+            return floo_chan_e::FlooRsp;
+        }
+    }
+
+    function nw_chan_mapping (
+        ch: input nw_ch_e,
+    ) -> floo_chan_e {
+        if ch == nw_ch_e::NarrowAw || ch == nw_ch_e::NarrowW || ch == nw_ch_e::NarrowAr || ch == nw_ch_e::WideAr {
+            return floo_chan_e::FlooReq;
+        } else if ch == nw_ch_e::WideAw || ch == nw_ch_e::WideW || ch == nw_ch_e::WideR {
+            return floo_chan_e::FlooWide;
+        } else {
+            return floo_chan_e::FlooRsp;
+        }
+    }
+
+    function axi_cfg_swap_iw (
+        cfg: input axi_cfg_t,
+    ) -> axi_cfg_t {
+        return axi_cfg_t'{
+            AddrWidth : cfg.AddrWidth ,
+            DataWidth : cfg.DataWidth ,
+            UserWidth : cfg.UserWidth ,
+            InIdWidth : cfg.OutIdWidth,
+            OutIdWidth: cfg.InIdWidth
+        };
+    }
+
+    function set_ports (
+        cfg   : input chimney_cfg_t,
+        en_sbr: input bit          ,
+        en_mgr: input bit          ,
+    ) -> chimney_cfg_t {
+        var ret          : chimney_cfg_t;
+        ret           = cfg;
+        ret.EnSbrPort = en_sbr;
+        ret.EnMgrPort = en_mgr;
+        return ret;
+    }
+
+    function max (
+        a: input u32,
+        b: input u32,
+    ) -> u32 {
+        return if (a >: b) ? a : b;
+    }
+
+    function min (
+        a: input u32,
+        b: input u32,
+    ) -> u32 {
+        return if (a <: b) ? a : b;
+    }
+
+    function axi_join_cfg (
+        cfg_n: input axi_cfg_t,
+        cfg_w: input axi_cfg_t,
+    ) -> axi_cfg_t {
+        return axi_cfg_t'{
+            AddrWidth : cfg_n.AddrWidth                            ,
+            DataWidth : max(cfg_n.DataWidth, cfg_w.DataWidth),
+            UserWidth : max(cfg_n.UserWidth, cfg_w.UserWidth),
+            InIdWidth : 0                                          ,
+            OutIdWidth: max(cfg_n.OutIdWidth, cfg_w.OutIdWidth) + 1
+        };
+    }
+
+    function get_axi_chan_width (
+        cfg: input axi_cfg_t,
+        ch : input axi_ch_e ,
+    ) -> u32 {
+        case ch {
+            axi_ch_e::AxiAw: return axi::axi_pkg::aw_width(cfg.AddrWidth, cfg.InIdWidth, cfg.UserWidth);
+            axi_ch_e::AxiW : return axi::axi_pkg::w_width(cfg.DataWidth, cfg.UserWidth);
+            axi_ch_e::AxiB : return axi::axi_pkg::b_width(cfg.InIdWidth, cfg.UserWidth);
+            axi_ch_e::AxiAr: return axi::axi_pkg::ar_width(cfg.AddrWidth, cfg.InIdWidth, cfg.UserWidth);
+            axi_ch_e::AxiR : return axi::axi_pkg::r_width(cfg.DataWidth, cfg.InIdWidth, cfg.UserWidth);
+            default        : return 0;
+        }
+    }
+
+    function get_nw_chan_width (
+        cfg_n: input axi_cfg_t,
+        cfg_w: input axi_cfg_t,
+        ch   : input nw_ch_e  ,
+    ) -> u32 {
+        case ch {
+            nw_ch_e::NarrowAw: return axi::axi_pkg::aw_width(cfg_n.AddrWidth, cfg_n.InIdWidth, cfg_n.UserWidth);
+            nw_ch_e::NarrowW : return axi::axi_pkg::w_width(cfg_n.DataWidth, cfg_n.UserWidth);
+            nw_ch_e::NarrowAr: return axi::axi_pkg::ar_width(cfg_n.AddrWidth, cfg_n.InIdWidth, cfg_n.UserWidth);
+            nw_ch_e::NarrowB : return axi::axi_pkg::b_width(cfg_n.InIdWidth, cfg_n.UserWidth);
+            nw_ch_e::NarrowR : return axi::axi_pkg::r_width(cfg_n.DataWidth, cfg_n.InIdWidth, cfg_n.UserWidth);
+            nw_ch_e::WideAw  : return axi::axi_pkg::aw_width(cfg_w.AddrWidth, cfg_w.InIdWidth, cfg_w.UserWidth);
+            nw_ch_e::WideW   : return axi::axi_pkg::w_width(cfg_w.DataWidth, cfg_w.UserWidth);
+            nw_ch_e::WideR   : return axi::axi_pkg::r_width(cfg_w.DataWidth, cfg_w.InIdWidth, cfg_w.UserWidth);
+            nw_ch_e::WideAr  : return axi::axi_pkg::ar_width(cfg_w.AddrWidth, cfg_w.InIdWidth, cfg_w.UserWidth);
+            nw_ch_e::WideB   : return axi::axi_pkg::b_width(cfg_w.InIdWidth, cfg_w.UserWidth);
+            default          : return 0;
+        }
+    }
+
+    function get_max_axi_payload_bits (
+        cfg: input axi_cfg_t  ,
+        ch : input floo_chan_e,
+    ) -> u32 {
+        var max_payload_bits: u32;
+        max_payload_bits = 0;
+        for i in 0..axi_ch_e::NumAxiChannels {
+            if axi_chan_mapping(i as axi_ch_e) == ch {
+                if get_axi_chan_width(cfg, i as axi_ch_e) >: max_payload_bits {
+                    max_payload_bits = get_axi_chan_width(cfg, i as axi_ch_e);
+                }
+            }
+        }
+        return max_payload_bits + 1;
+    }
+
+    function get_max_nw_payload_bits (
+        cfg_n: input axi_cfg_t  ,
+        cfg_w: input axi_cfg_t  ,
+        ch   : input floo_chan_e,
+    ) -> u32 {
+        var max_payload_bits: u32;
+        max_payload_bits = 0;
+        for i in 0..nw_ch_e::NumNWAxiChannels {
+            if nw_chan_mapping(i as nw_ch_e) == ch {
+                if get_nw_chan_width(cfg_n, cfg_w, i as nw_ch_e) >: max_payload_bits {
+                    max_payload_bits = get_nw_chan_width(cfg_n, cfg_w, i as nw_ch_e);
+                }
+            }
+        }
+        return max_payload_bits + 1;
+    }
+
+    function get_axi_rsvd_bits (
+        cfg: input axi_cfg_t,
+        ch : input axi_ch_e ,
+    ) -> u32 {
+        return get_max_axi_payload_bits(cfg, axi_chan_mapping(ch)) - get_axi_chan_width(cfg, ch);
+    }
+
+    function get_nw_rsvd_bits (
+        cfg_n: input axi_cfg_t,
+        cfg_w: input axi_cfg_t,
+        ch   : input nw_ch_e  ,
+    ) -> u32 {
+        return get_max_nw_payload_bits(cfg_n, cfg_w, nw_chan_mapping(ch)) - get_nw_chan_width(cfg_n, cfg_w, ch);
+    }
+
+    function en_narrow_seq_reduction (
+        cfg: input collect_op_fe_cfg_t,
+    ) -> bit {
+        return cfg.EnNarrowSeqReduction;
+    }
+
+    function en_narrow_reduction (
+        cfg: input collect_op_fe_cfg_t,
+    ) -> bit {
+        return en_narrow_seq_reduction(cfg) | cfg.EnLsbAnd;
+    }
+
+    function en_wide_reduction (
+        cfg: input collect_op_fe_cfg_t,
+    ) -> bit {
+        return cfg.EnWideSeqReduction;
+    }
+
+    function en_narrow_collective (
+        cfg: input collect_op_fe_cfg_t,
+    ) -> bit {
+        return cfg.EnNarrowMulticast | en_narrow_reduction(cfg);
+    }
+
+    function en_wide_collective (
+        cfg: input collect_op_fe_cfg_t,
+    ) -> bit {
+        return cfg.EnWideMulticast | en_wide_reduction(cfg);
+    }
+
+    function en_collective (
+        cfg: input collect_op_fe_cfg_t,
+    ) -> bit {
+        return en_wide_collective(cfg) | en_narrow_collective(cfg);
+    }
+
+    function en_sequential_support (
+        cfg: input collect_op_be_cfg_t,
+    ) -> bit {
+        return cfg.EnNarrowSeqReduction | cfg.EnWideSeqReduction;
+    }
+
+    function en_parallel_support (
+        cfg: input collect_op_be_cfg_t,
+    ) -> bit {
+        return cfg.EnLsbAnd | cfg.EnCollectB | cfg.EnSelectAW;
+    }
+
+    function en_multicast_support (
+        cfg: input collect_op_be_cfg_t,
+    ) -> bit {
+        return cfg.EnMulticast;
+    }
+
+    function coll_fe2be (
+        fe_ops: input collect_op_fe_cfg_t,
+        ch    : input nw_ch_e            ,
+    ) -> collect_op_be_cfg_t {
+        var be: collect_op_be_cfg_t;
+        be = '0;
+        case nw_chan_mapping(ch) {
+            floo_chan_e::FlooReq: {
+                be.EnMulticast          = fe_ops.EnNarrowMulticast;
+                be.EnLsbAnd             = fe_ops.EnLsbAnd;
+                be.EnNarrowSeqReduction = fe_ops.EnNarrowSeqReduction;
+                be.EnSelectAW           = fe_ops.EnLsbAnd;
+            }
+            floo_chan_e::FlooRsp: {
+                be.EnMulticast = en_narrow_reduction(fe_ops) | en_wide_reduction(fe_ops);
+                be.EnCollectB  = fe_ops.EnNarrowMulticast | fe_ops.EnWideMulticast;
+            }
+            floo_chan_e::FlooWide: {
+                be.EnMulticast        = fe_ops.EnWideMulticast;
+                be.EnWideSeqReduction = fe_ops.EnWideSeqReduction;
+            }
+            default: be = '0;
+        }
+        return be;
+    }
+}

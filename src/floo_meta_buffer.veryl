@@ -1,0 +1,461 @@
+// Copyright 2023 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Tim Fischer <fischeti@iis.ee.ethz.ch>
+// Lorenzo Leone <lleone@iis.ee.ethz.ch>
+// Chen Wu <chenwu@student.ethz.ch>
+// Ported to Veryl from hw/floo_meta_buffer.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_meta_buffer #(
+    param InIdWidth    : u32                   = 0                              ,
+    param OutIdWidth   : u32                   = 0                              ,
+    param MaxTxns      : i32                   = 32'd0                          ,
+    param MaxUniqueIds : i32                   = 32'd1                          ,
+    param AtopSupport  : bit                   = 1'b1                           ,
+    param MaxAtomicTxns: i32                   = 32'd1                          ,
+    param axi_in_req_t : type                  = axi::axi_default_pkg::req_t    ,
+    param axi_in_rsp_t : type                  = axi::axi_default_pkg::rsp_t    ,
+    param axi_out_req_t: type                  = axi::axi_default_pkg::req_t    ,
+    param axi_out_rsp_t: type                  = axi::axi_default_pkg::rsp_t    ,
+    param buf_t        : type                  = floo_default_ni_pkg::meta_buf_t,
+    param RouteCfg     : floo_pkg::route_cfg_t = '0                             ,
+    param addr_t       : type                  = logic                          ,
+    param sam_rule_t   : type                  = logic                          ,
+    param Sam          : sam_rule_t           <common_cells::cc_pkg::iomsb(RouteCfg.NumSamRules)
+        + 1> = '0                             ,
+    param id_t         : type                  = floo_default_ni_pkg::id_t      ,
+    param sam_idx_t    : type                  = id_t                           ,
+    param mask_sel_t   : type                  = floo_default_ni_pkg::mask_sel_t,
+) (
+    clk_i        : input  clock        ,
+    rst_ni       : input  reset        ,
+    test_enable_i: input  logic        ,
+    id_i         : input  id_t         ,
+    axi_req_i    : input  axi_in_req_t ,
+    axi_rsp_o    : output axi_in_rsp_t ,
+    axi_req_o    : output axi_out_req_t,
+    axi_rsp_i    : input  axi_out_rsp_t,
+    aw_buf_i     : input  buf_t        ,
+    ar_buf_i     : input  buf_t        ,
+    r_buf_o      : output buf_t        ,
+    b_buf_o      : output buf_t        ,
+) {
+    const IdMinWidth: u32                                                = if InIdWidth >: OutIdWidth ?
+        OutIdWidth
+    :
+        InIdWidth
+    ;
+    type id_in_t    = logic<common_cells::cc_pkg::iomsb(InIdWidth) + 1> ;
+    type id_out_t   = logic<common_cells::cc_pkg::iomsb(OutIdWidth) + 1>;
+    type id_min_t   = logic<common_cells::cc_pkg::iomsb(IdMinWidth) + 1>;
+
+    const EnCollective: bit = floo_pkg::en_collective(RouteCfg.CollectiveCfg.OpCfg);
+
+    var ar_no_atop_buf_full: logic;
+    var aw_no_atop_buf_full: logic;
+    var ar_no_atop_push    : logic;
+    var aw_no_atop_push    : logic;
+    var ar_no_atop_pop     : logic;
+    var aw_no_atop_pop     : logic;
+    var is_atop_r_rsp      : logic;
+    var is_atop_b_rsp      : logic;
+    var is_atop_aw         : logic;
+    var atop_has_r_rsp     : logic;
+
+    var no_atop_r_buf: buf_t                                                ;
+    var no_atop_b_buf: buf_t                                                ;
+    var atop_r_buf   : buf_t<common_cells::cc_pkg::iomsb(MaxAtomicTxns) + 1>;
+    var atop_b_buf   : buf_t<common_cells::cc_pkg::iomsb(MaxAtomicTxns) + 1>;
+
+    var no_atop_aw_req_id: id_out_t;
+    var no_atop_ar_req_id: id_out_t;
+
+    var axi_addr: addr_t;
+
+    if MaxUniqueIds == 1 :gen_no_atop_fifos {
+        assign no_atop_aw_req_id = '1;
+        assign no_atop_ar_req_id = '1;
+
+        inst i_ar_no_atop_fifo: common_cells::cc_fifo #(
+            FallThrough: 1'b0   ,
+            Depth      : MaxTxns,
+            data_t     : buf_t  ,
+        ) (
+            clk_i                       ,
+            rst_ni                      ,
+            clr_i  : 1'b0               ,
+            flush_i: 1'b0               ,
+            full_o : ar_no_atop_buf_full,
+            empty_o: _                  ,
+            usage_o: _                  ,
+            data_i : ar_buf_i           ,
+            push_i : ar_no_atop_push    ,
+            data_o : no_atop_r_buf      ,
+            pop_i  : ar_no_atop_pop     ,
+        );
+
+        inst i_aw_no_atop_fifo: common_cells::cc_fifo #(
+            FallThrough: 1'b0   ,
+            Depth      : MaxTxns,
+            data_t     : buf_t  ,
+        ) (
+            clk_i                       ,
+            rst_ni                      ,
+            clr_i  : 1'b0               ,
+            flush_i: 1'b0               ,
+            full_o : aw_no_atop_buf_full,
+            empty_o: _                  ,
+            usage_o: _                  ,
+            data_i : aw_buf_i           ,
+            push_i : aw_no_atop_push    ,
+            data_o : no_atop_b_buf      ,
+            pop_i  : aw_no_atop_pop     ,
+        );
+    } else :gen_no_atop_id_queue {
+        var b_oup_gnt       : logic;
+        var b_oup_data_valid: logic;
+        var r_oup_gnt       : logic;
+        var r_oup_data_valid: logic;
+
+        var no_atop_aw_req_id_in: id_out_t;
+        var no_atop_ar_req_id_in: id_out_t;
+
+        assign no_atop_aw_req_id    = (MaxAtomicTxns as id_min_t) + (axi_req_i.aw.id as id_min_t);
+        assign no_atop_ar_req_id    = (MaxAtomicTxns as id_min_t) + (axi_req_i.ar.id as id_min_t);
+        assign no_atop_aw_req_id_in = axi_rsp_i.b.id - (MaxAtomicTxns as id_min_t);
+        assign no_atop_ar_req_id_in = axi_rsp_i.r.id - (MaxAtomicTxns as id_min_t);
+
+        var aw_no_atop_buf_not_full: logic;
+        var ar_no_atop_buf_not_full: logic;
+
+        #[allow(missing_port)]
+        inst i_aw_no_atop_id_queue: common_cells::cc_id_queue #(
+            IdWidth : IdMinWidth,
+            Capacity: MaxTxns   ,
+            FullBw  : 1'b1      ,
+            data_t  : buf_t     ,
+        ) (
+            clk_i                                        ,
+            rst_ni                                       ,
+            inp_id_i        : axi_req_i.aw.id as id_min_t,
+            inp_data_i      : aw_buf_i                   ,
+            inp_req_i       : aw_no_atop_push            ,
+            inp_gnt_o       : aw_no_atop_buf_not_full    ,
+            exists_data_i   : '0                         ,
+            exists_mask_i   : '0                         ,
+            exists_req_i    : '0                         ,
+            exists_o        : _                          ,
+            exists_gnt_o    : _                          ,
+            oup_id_i        : no_atop_aw_req_id_in       ,
+            oup_pop_i       : aw_no_atop_pop             ,
+            oup_req_i       : axi_rsp_i.b_valid          ,
+            oup_data_o      : no_atop_b_buf              ,
+            oup_data_valid_o: b_oup_data_valid           ,
+            oup_gnt_o       : b_oup_gnt                  ,
+        );
+
+        #[allow(missing_port)]
+        inst i_ar_no_atop_id_queue: common_cells::cc_id_queue #(
+            IdWidth : IdMinWidth,
+            Capacity: MaxTxns   ,
+            FullBw  : 1'b1      ,
+            data_t  : buf_t     ,
+        ) (
+            clk_i                                        ,
+            rst_ni                                       ,
+            inp_id_i        : axi_req_i.ar.id as id_min_t,
+            inp_data_i      : ar_buf_i                   ,
+            inp_req_i       : ar_no_atop_push            ,
+            inp_gnt_o       : ar_no_atop_buf_not_full    ,
+            exists_data_i   : '0                         ,
+            exists_mask_i   : '0                         ,
+            exists_req_i    : '0                         ,
+            exists_o        : _                          ,
+            exists_gnt_o    : _                          ,
+            oup_id_i        : no_atop_ar_req_id_in       ,
+            oup_pop_i       : ar_no_atop_pop             ,
+            oup_req_i       : axi_rsp_i.r_valid          ,
+            oup_data_o      : no_atop_r_buf              ,
+            oup_data_valid_o: r_oup_data_valid           ,
+            oup_gnt_o       : r_oup_gnt                  ,
+        );
+
+        assign ar_no_atop_buf_full = !ar_no_atop_buf_not_full;
+        assign aw_no_atop_buf_full = !aw_no_atop_buf_not_full;
+    }
+
+    assign ar_no_atop_push = axi_req_o.ar_valid && axi_rsp_i.ar_ready;
+    assign ar_no_atop_pop  = axi_rsp_o.r_valid && axi_req_i.r_ready && axi_rsp_o.r.last && !is_atop_r_rsp;
+    assign is_atop_aw      = axi_req_i.aw_valid && axi_req_i.aw.atop[5:4] != axi::axi_pkg::ATOP_NONE;
+    assign aw_no_atop_push = axi_req_o.aw_valid && axi_rsp_i.aw_ready && !is_atop_aw;
+    assign aw_no_atop_pop  = axi_rsp_o.b_valid && axi_req_i.b_ready && !is_atop_b_rsp;
+
+    assign is_atop_r_rsp = AtopSupport && axi_rsp_i.r_valid && (axi_rsp_i.r.id <: MaxAtomicTxns);
+    assign is_atop_b_rsp = AtopSupport && axi_rsp_i.b_valid && (axi_rsp_i.b.id <: MaxAtomicTxns);
+
+    assign r_buf_o = if (is_atop_r_rsp && AtopSupport) ? atop_r_buf[axi_rsp_i.r.id] : no_atop_r_buf;
+    assign b_buf_o = if (is_atop_b_rsp && AtopSupport) ? atop_b_buf[axi_rsp_i.b.id] : no_atop_b_buf;
+
+    const AddrWidth: u32 = $bits(addr_t);
+    if EnCollective && RouteCfg.UseIdTable && floo_pkg::is_dor_algo(RouteCfg.RouteAlgo) :gen_mcast_table_conversion {
+        var out        : id_t      ;
+        var in_mask    : id_t      ;
+        var in_id      : id_t      ;
+        var x_mask_sel : mask_sel_t;
+        var y_mask_sel : mask_sel_t;
+        var x_addr_mask: addr_t    ;
+        var y_addr_mask: addr_t    ;
+        var in_addr    : addr_t    ;
+        var base_id    : id_t      ;
+
+        assign in_mask = aw_buf_i.hdr.collective_mask;
+        assign in_id   = aw_buf_i.hdr.dst_id;
+        always_comb {
+            base_id.x       = x_mask_sel.base_id;
+            base_id.y       = y_mask_sel.base_id;
+            base_id.port_id = '0;
+        }
+        assign out     = ((~in_mask & in_id) | (in_mask & id_i)) & ~base_id;
+        assign in_addr = axi_req_i.aw.addr;
+        inst i_floo_id_translation: floo_id_translation #(
+            RouteCfg   : RouteCfg  ,
+            Sam        : Sam       ,
+            sam_idx_t  : sam_idx_t ,
+            id_t       : id_t      ,
+            addr_t     : addr_t    ,
+            addr_rule_t: sam_rule_t,
+            mask_sel_t : mask_sel_t,
+        ) (
+            clk_i                            ,
+            rst_ni                           ,
+            valid_i      : axi_req_i.aw_valid,
+            addr_i       : in_addr           ,
+            id_o         : _                 ,
+            mask_addr_x_o: x_mask_sel        ,
+            mask_addr_y_o: y_mask_sel        ,
+        );
+        always_comb {
+            x_addr_mask = (({1'b1 repeat AddrWidth} >> (AddrWidth - x_mask_sel.len)) << x_mask_sel.offset);
+            y_addr_mask = (({1'b1 repeat AddrWidth} >> (AddrWidth - y_mask_sel.len)) << y_mask_sel.offset);
+        }
+        assign axi_addr = (in_addr & ~(x_addr_mask | y_addr_mask))
+            | ((out.x << x_mask_sel.offset) | (out.y << y_mask_sel.offset));
+    } else :gen_no_mcast {
+        assign axi_addr = axi_req_i.aw.addr;
+    }
+
+    if AtopSupport :gen_atop_support {
+        var ar_atop_reg_full    : logic<MaxAtomicTxns>;
+        var aw_atop_reg_full    : logic<MaxAtomicTxns>;
+        var ar_atop_reg_empty   : logic<MaxAtomicTxns>;
+        var aw_atop_reg_empty   : logic<MaxAtomicTxns>;
+        var ar_atop_reg_push    : logic<MaxAtomicTxns>;
+        var aw_atop_reg_push    : logic<MaxAtomicTxns>;
+        var ar_atop_reg_pop     : logic<MaxAtomicTxns>;
+        var aw_atop_reg_pop     : logic<MaxAtomicTxns>;
+        var available_atop_ids  : logic<MaxAtomicTxns>;
+        var no_atop_id_available: logic               ;
+
+        assign atop_has_r_rsp       = axi_req_i.aw.atop[axi::axi_pkg::ATOP_R_RESP];
+        assign available_atop_ids   = ar_atop_reg_empty & aw_atop_reg_empty;
+        assign no_atop_id_available = (available_atop_ids == '0);
+
+        for i in 0..MaxAtomicTxns :i_ar_atop_regs {
+            inst i_ar_atop_regs: common_cells::cc_stream_register #(
+                data_t: buf_t,
+            ) (
+                clk_i                        ,
+                rst_ni                       ,
+                clr_i  : '0                  ,
+                valid_i: ar_atop_reg_push[i] ,
+                ready_o: ar_atop_reg_empty[i],
+                data_i : ar_buf_i            ,
+                valid_o: ar_atop_reg_full[i] ,
+                ready_i: ar_atop_reg_pop[i]  ,
+                data_o : atop_r_buf[i]       ,
+            );
+        }
+
+        for i in 0..MaxAtomicTxns :i_aw_atop_regs {
+            inst i_aw_atop_regs: common_cells::cc_stream_register #(
+                data_t: buf_t,
+            ) (
+                clk_i                        ,
+                rst_ni                       ,
+                clr_i  : '0                  ,
+                valid_i: aw_atop_reg_push[i] ,
+                ready_o: aw_atop_reg_empty[i],
+                data_i : aw_buf_i            ,
+                valid_o: aw_atop_reg_full[i] ,
+                ready_i: aw_atop_reg_pop[i]  ,
+                data_o : atop_b_buf[i]       ,
+            );
+        }
+
+        type atop_req_id_t      = logic        <common_cells::cc_pkg::idx_width(MaxAtomicTxns)>;
+        var lzc_cnt_q         : atop_req_id_t                                                ;
+        var lzc_cnt_d         : atop_req_id_t                                                ;
+        var atop_req_id       : atop_req_id_t                                                ;
+        var atop_req_pending_q: logic                                                        ;
+        var atop_req_pending_d: logic                                                        ;
+
+        inst i_lzc: common_cells::cc_lzc #(
+            Width: MaxAtomicTxns                                          ,
+            Mode : common_cells::cc_pkg::lzc_mode_e::LZC_TRAILING_ZERO_CNT,
+        ) (
+            in_i   : available_atop_ids,
+            cnt_o  : lzc_cnt_d         ,
+            empty_o: _                 ,
+        );
+
+        assign atop_req_id        = if (atop_req_pending_q) ? lzc_cnt_q : lzc_cnt_d;
+        assign atop_req_pending_d = is_atop_aw && axi_req_o.aw_valid && !axi_rsp_i.aw_ready;
+
+        always_ff (clk_i, rst_ni) {
+            if_reset {
+                atop_req_pending_q = '0;
+            } else {
+                atop_req_pending_q = atop_req_pending_d;
+            }
+        }
+        always_ff (clk_i, rst_ni) {
+            if_reset {
+                lzc_cnt_q = '0;
+            } else if !atop_req_pending_q {
+                lzc_cnt_q = lzc_cnt_d;
+            }
+        }
+
+        always_comb {
+            ar_atop_reg_push                = '0;
+            aw_atop_reg_push                = '0;
+            ar_atop_reg_pop                 = '0;
+            aw_atop_reg_pop                 = '0;
+            ar_atop_reg_push[atop_req_id]   = is_atop_aw && atop_has_r_rsp && axi_req_o.aw_valid && axi_rsp_i.aw_ready;
+            aw_atop_reg_push[atop_req_id]   = is_atop_aw && axi_req_o.aw_valid && axi_rsp_i.aw_ready;
+            ar_atop_reg_pop[axi_rsp_i.r.id] = is_atop_r_rsp && axi_rsp_o.r_valid && axi_req_i.r_ready
+                && axi_rsp_o.r.last;
+            aw_atop_reg_pop[axi_rsp_i.b.id] = is_atop_b_rsp && axi_rsp_o.b_valid && axi_req_i.b_ready;
+        }
+
+        always_comb {
+            axi_req_o.aw.id     = axi_req_i.aw.id;
+            axi_req_o.aw.addr   = axi_req_i.aw.addr;
+            axi_req_o.aw.len    = axi_req_i.aw.len;
+            axi_req_o.aw.size   = axi_req_i.aw.size;
+            axi_req_o.aw.burst  = axi_req_i.aw.burst;
+            axi_req_o.aw.lock   = axi_req_i.aw.lock;
+            axi_req_o.aw.cache  = axi_req_i.aw.cache;
+            axi_req_o.aw.prot   = axi_req_i.aw.prot;
+            axi_req_o.aw.qos    = axi_req_i.aw.qos;
+            axi_req_o.aw.region = axi_req_i.aw.region;
+            axi_req_o.aw.atop   = axi_req_i.aw.atop;
+            axi_req_o.aw.user   = axi_req_i.aw.user;
+            axi_req_o.aw_valid  = axi_req_i.aw_valid;
+            axi_req_o.w.data    = axi_req_i.w.data;
+            axi_req_o.w.strb    = axi_req_i.w.strb;
+            axi_req_o.w.last    = axi_req_i.w.last;
+            axi_req_o.w.user    = axi_req_i.w.user;
+            axi_req_o.w_valid   = axi_req_i.w_valid;
+            axi_req_o.b_ready   = axi_req_i.b_ready;
+            axi_req_o.ar.id     = axi_req_i.ar.id;
+            axi_req_o.ar.addr   = axi_req_i.ar.addr;
+            axi_req_o.ar.len    = axi_req_i.ar.len;
+            axi_req_o.ar.size   = axi_req_i.ar.size;
+            axi_req_o.ar.burst  = axi_req_i.ar.burst;
+            axi_req_o.ar.lock   = axi_req_i.ar.lock;
+            axi_req_o.ar.cache  = axi_req_i.ar.cache;
+            axi_req_o.ar.prot   = axi_req_i.ar.prot;
+            axi_req_o.ar.qos    = axi_req_i.ar.qos;
+            axi_req_o.ar.region = axi_req_i.ar.region;
+            axi_req_o.ar.user   = axi_req_i.ar.user;
+            axi_req_o.ar_valid  = axi_req_i.ar_valid;
+            axi_req_o.r_ready   = axi_req_i.r_ready;
+            axi_rsp_o.aw_ready  = axi_rsp_i.aw_ready;
+            axi_rsp_o.ar_ready  = axi_rsp_i.ar_ready;
+            axi_rsp_o.w_ready   = axi_rsp_i.w_ready;
+            axi_rsp_o.b_valid   = axi_rsp_i.b_valid;
+            axi_rsp_o.b.id      = axi_rsp_i.b.id;
+            axi_rsp_o.b.resp    = axi_rsp_i.b.resp;
+            axi_rsp_o.b.user    = axi_rsp_i.b.user;
+            axi_rsp_o.r_valid   = axi_rsp_i.r_valid;
+            axi_rsp_o.r.id      = axi_rsp_i.r.id;
+            axi_rsp_o.r.data    = axi_rsp_i.r.data;
+            axi_rsp_o.r.resp    = axi_rsp_i.r.resp;
+            axi_rsp_o.r.last    = axi_rsp_i.r.last;
+            axi_rsp_o.r.user    = axi_rsp_i.r.user;
+            axi_req_o.ar.id     = no_atop_ar_req_id;
+            axi_req_o.aw.id     = if (is_atop_aw) ? atop_req_id : no_atop_aw_req_id;
+            axi_rsp_o.r.id      = if (is_atop_r_rsp) ? atop_r_buf[axi_rsp_i.r.id] : no_atop_r_buf.id;
+            axi_rsp_o.b.id      = if (is_atop_b_rsp) ? atop_b_buf[axi_rsp_i.b.id] : no_atop_b_buf.id;
+            axi_req_o.ar_valid  = axi_req_i.ar_valid && !ar_no_atop_buf_full;
+            axi_rsp_o.ar_ready  = axi_rsp_i.ar_ready && !ar_no_atop_buf_full;
+            axi_req_o.aw_valid  = axi_req_i.aw_valid
+                && (if (is_atop_aw) ? !no_atop_id_available : !aw_no_atop_buf_full);
+            axi_rsp_o.aw_ready  = axi_rsp_i.aw_ready
+                && (if (is_atop_aw) ? !no_atop_id_available : !aw_no_atop_buf_full);
+            axi_req_o.aw.addr   = axi_addr;
+        }
+    } else :gen_no_atop_support {
+        assign atop_r_buf = '0;
+        assign atop_b_buf = '0;
+
+        always_comb {
+            axi_req_o.aw.id     = axi_req_i.aw.id;
+            axi_req_o.aw.addr   = axi_req_i.aw.addr;
+            axi_req_o.aw.len    = axi_req_i.aw.len;
+            axi_req_o.aw.size   = axi_req_i.aw.size;
+            axi_req_o.aw.burst  = axi_req_i.aw.burst;
+            axi_req_o.aw.lock   = axi_req_i.aw.lock;
+            axi_req_o.aw.cache  = axi_req_i.aw.cache;
+            axi_req_o.aw.prot   = axi_req_i.aw.prot;
+            axi_req_o.aw.qos    = axi_req_i.aw.qos;
+            axi_req_o.aw.region = axi_req_i.aw.region;
+            axi_req_o.aw.atop   = axi_req_i.aw.atop;
+            axi_req_o.aw.user   = axi_req_i.aw.user;
+            axi_req_o.aw_valid  = axi_req_i.aw_valid;
+            axi_req_o.w.data    = axi_req_i.w.data;
+            axi_req_o.w.strb    = axi_req_i.w.strb;
+            axi_req_o.w.last    = axi_req_i.w.last;
+            axi_req_o.w.user    = axi_req_i.w.user;
+            axi_req_o.w_valid   = axi_req_i.w_valid;
+            axi_req_o.b_ready   = axi_req_i.b_ready;
+            axi_req_o.ar.id     = axi_req_i.ar.id;
+            axi_req_o.ar.addr   = axi_req_i.ar.addr;
+            axi_req_o.ar.len    = axi_req_i.ar.len;
+            axi_req_o.ar.size   = axi_req_i.ar.size;
+            axi_req_o.ar.burst  = axi_req_i.ar.burst;
+            axi_req_o.ar.lock   = axi_req_i.ar.lock;
+            axi_req_o.ar.cache  = axi_req_i.ar.cache;
+            axi_req_o.ar.prot   = axi_req_i.ar.prot;
+            axi_req_o.ar.qos    = axi_req_i.ar.qos;
+            axi_req_o.ar.region = axi_req_i.ar.region;
+            axi_req_o.ar.user   = axi_req_i.ar.user;
+            axi_req_o.ar_valid  = axi_req_i.ar_valid;
+            axi_req_o.r_ready   = axi_req_i.r_ready;
+            axi_rsp_o.aw_ready  = axi_rsp_i.aw_ready;
+            axi_rsp_o.ar_ready  = axi_rsp_i.ar_ready;
+            axi_rsp_o.w_ready   = axi_rsp_i.w_ready;
+            axi_rsp_o.b_valid   = axi_rsp_i.b_valid;
+            axi_rsp_o.b.id      = axi_rsp_i.b.id;
+            axi_rsp_o.b.resp    = axi_rsp_i.b.resp;
+            axi_rsp_o.b.user    = axi_rsp_i.b.user;
+            axi_rsp_o.r_valid   = axi_rsp_i.r_valid;
+            axi_rsp_o.r.id      = axi_rsp_i.r.id;
+            axi_rsp_o.r.data    = axi_rsp_i.r.data;
+            axi_rsp_o.r.resp    = axi_rsp_i.r.resp;
+            axi_rsp_o.r.last    = axi_rsp_i.r.last;
+            axi_rsp_o.r.user    = axi_rsp_i.r.user;
+            axi_req_o.ar.id     = no_atop_ar_req_id;
+            axi_req_o.aw.id     = no_atop_aw_req_id;
+            axi_rsp_o.r.id      = no_atop_r_buf.id;
+            axi_rsp_o.b.id      = no_atop_b_buf.id;
+            axi_req_o.ar_valid  = axi_req_i.ar_valid && !ar_no_atop_buf_full;
+            axi_rsp_o.ar_ready  = axi_rsp_i.ar_ready && !ar_no_atop_buf_full;
+            axi_req_o.aw_valid  = axi_req_i.aw_valid && !aw_no_atop_buf_full;
+            axi_rsp_o.aw_ready  = axi_rsp_i.aw_ready && !aw_no_atop_buf_full;
+            axi_req_o.aw.addr   = axi_addr;
+        }
+    }
+}

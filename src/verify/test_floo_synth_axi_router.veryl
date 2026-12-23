@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: SHL-0.51
+
+#[test(test_floo_synth_axi_router)]
+module test_floo_synth_axi_router {
+    const N   : u32     = 100000;
+    const W   : u32     = 5 * $bits(floo_synth_axi_pkg::floo_req_t) + 5 * $bits(floo_synth_axi_pkg::floo_rsp_t);
+    const SEED: bit<32> = 32'd1;
+
+    inst clk: $tb::clock_gen;
+    inst rst: $tb::reset_gen ( clk );
+
+    var trace     : logic                         <W>  [N];
+    var got       : logic                         <W>     ;
+    var errs      : logic                         <32>    ;
+    var floo_req_i: floo_synth_axi_pkg::floo_req_t<5>     ;
+    var floo_rsp_i: floo_synth_axi_pkg::floo_rsp_t<5>     ;
+    var floo_req_o: floo_synth_axi_pkg::floo_req_t<5>     ;
+    var floo_rsp_o: floo_synth_axi_pkg::floo_rsp_t<5>     ;
+
+    inst traffic: floo_axi_router_traffic #(
+        SEED  ,
+    ) (
+        clk_i     : clk,
+        rst_ni    : rst,
+        floo_req_o     ,
+        floo_rsp_o     ,
+        floo_req_i     ,
+        floo_rsp_i     ,
+    );
+
+    inst dut: floo_synth_axi_router (
+        clk_i         : clk                                                          ,
+        rst_ni        : rst                                                          ,
+        test_enable_i : 1'b0                                                         ,
+        id_i          : floo_synth_params_pkg::id_t'{x: 2'd1, y: 2'd1, port_id: 1'b0},
+        id_route_map_i: 1'b0                                                         ,
+        floo_req_i                                                                   ,
+        floo_rsp_i                                                                   ,
+        floo_req_o                                                                   ,
+        floo_rsp_o                                                                   ,
+    );
+
+    initial {
+        $readmemh("verify/vectors/trace.hex", trace);
+        errs = 0;
+        rst.assert();
+        for i in 0..N {
+            clk.next(1);
+            got = {floo_req_o, floo_rsp_o};
+            if got != trace[i] {
+                if errs <: 5 {
+                    $display("cycle %0d mismatch", i);
+                    $display("  got %h", got);
+                    $display("  exp %h", trace[i]);
+                }
+                errs += 1;
+                if errs >= 5 {
+                    break;
+                }
+            }
+        }
+        $display("test_floo_synth_axi_router: %0d cycles, %0d mismatches", N, errs);
+        $assert(errs == 0, "trace mismatch");
+        $finish();
+    }
+}

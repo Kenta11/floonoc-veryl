@@ -1,0 +1,472 @@
+// Copyright 2022 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Michael Rogenmoser <michaero@iis.ee.ethz.ch>
+// Lorenzo Leone <lleone@iis.ee.ethz.ch>
+// Raphael Roth <raroth@student.ethz.ch>
+// Ported to Veryl from hw/floo_router.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_router #(
+    param NumRoutes      : u32                           = 2                                    ,
+    param NumInput       : u32                           = NumRoutes                            ,
+    param NumOutput      : u32                           = NumRoutes                            ,
+    param NumVirtChannels: u32                           = 1                                    ,
+    param NumPhysChannels: u32                           = 1                                    ,
+    param InFifoDepth    : u32                           = 0                                    ,
+    param OutFifoDepth   : u32                           = 0                                    ,
+    param RouteAlgo      : floo_pkg::route_algo_e        = floo_pkg::route_algo_e::IdTable      ,
+    param IdWidth        : u32                           = 0                                    ,
+    param id_t           : type                          = floo_default_router_pkg::id_t        ,
+    param NumAddrRules   : u32                           = 1                                    ,
+    param XYRouteOpt     : bit                           = 1'b1                                 ,
+    param NoLoopback     : bit                           = 1'b1                                 ,
+    param VcImpl         : floo_pkg::vc_impl_e           = floo_pkg::vc_impl_e::VcNaive         ,
+    param CollectiveCfg  : floo_pkg::collect_op_be_cfg_t = floo_pkg::CollectiveSupportDefaultCfg,
+    param RedCfg         : floo_pkg::reduction_cfg_t     = '0                                   ,
+    param AxiCfgOffload  : floo_pkg::axi_cfg_t           = '0                                   ,
+    param AxiCfgParallel : floo_pkg::axi_cfg_t           = '0                                   ,
+    param addr_rule_t    : type                          = logic                                ,
+    param flit_t         : type                          = floo_default_router_pkg::flit_t      ,
+    param hdr_t          : type                          = floo_default_router_pkg::hdr_t       ,
+    param collect_op_t   : type                          = logic                                ,
+    param red_req_t      : type                          = floo_default_router_pkg::red_req_t   ,
+    param red_rsp_t      : type                          = floo_default_router_pkg::red_rsp_t   ,
+) (
+    clk_i         : input  clock                                                     ,
+    rst_ni        : input  reset                                                     ,
+    test_enable_i : input  logic                                                     ,
+    xy_id_i       : input  id_t                                                      ,
+    id_route_map_i: input  addr_rule_t<common_cells::cc_pkg::iomsb(NumAddrRules) + 1>,
+    valid_i       : input  logic      <NumInput, NumVirtChannels>                    ,
+    ready_o       : output logic      <NumInput, NumVirtChannels>                    ,
+    data_i        : input  flit_t     <NumInput, NumPhysChannels>                    ,
+    credit_o      : output logic      <NumInput, NumVirtChannels>                    ,
+    valid_o       : output logic      <NumOutput, NumVirtChannels>                   ,
+    ready_i       : input  logic      <NumOutput, NumVirtChannels>                   ,
+    data_o        : output flit_t     <NumOutput, NumPhysChannels>                   ,
+    credit_i      : input  logic      <NumOutput, NumVirtChannels>                   ,
+    offload_req_o : output red_req_t                                                 ,
+    offload_rsp_i : input  red_rsp_t                                                 ,
+) {
+    import floo_pkg::*;
+    import floo_pkg::route_algo_e::*;
+    import floo_pkg::route_direction_e::*;
+    import floo_pkg::vc_impl_e::*;
+    import floo_pkg::collect_reserved_op_e::*;
+
+    function is_multicast_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return op == Multicast;
+    }
+
+    function is_parallel_reduction_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return (op == LsbAnd) || (op == CollectB) || (op == SelectAW);
+    }
+
+    function is_seq_reduction_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return (op == SeqAW) || (op >= NumReservedCollectOps);
+    }
+
+    function is_reduction_op (
+        op: input collect_op_t,
+    ) -> bit {
+        return (op == LsbAnd) || (op == SelectAW) || is_seq_reduction_op(op);
+    }
+
+    const EnSequentialReduction: bit = en_sequential_support(CollectiveCfg);
+    const EnParallelReduction  : bit = en_parallel_support(CollectiveCfg);
+    const EnMultiCast          : bit = en_multicast_support(CollectiveCfg);
+    const EnCollective         : bit = (EnSequentialReduction | EnParallelReduction | EnMultiCast);
+
+    const LocalNumInputs      : u32 = NumInput + EnSequentialReduction;
+    const NumParallelRedRoutes: u32 = if (EnParallelReduction) ? NumInput : 0;
+
+    var in_data       : flit_t<NumInput, NumVirtChannels>           ;
+    var in_routed_data: flit_t<NumInput, NumVirtChannels>           ;
+    var in_valid      : logic <NumInput, NumVirtChannels>           ;
+    var in_ready      : logic <NumInput, NumVirtChannels>           ;
+    var route_mask    : logic <NumInput, NumVirtChannels, NumOutput>;
+
+    var credit_gnt_q: logic<NumInput, NumVirtChannels>;
+    var credit_gnt_d: logic<NumInput, NumVirtChannels>;
+
+    var red_offload_valid_in                  : logic <NumInput>           ;
+    var red_offload_ready_in                  : logic <NumInput>           ;
+    var red_offload_data_in                   : flit_t<NumInput>           ;
+    var red_offload_route_selected            : logic <NumInput, NumOutput>;
+    var red_offload_expected_in_route_loopback: logic <NumInput, NumInput> ;
+
+    var red_offload_valid_out: logic <NumOutput>;
+    var red_offload_ready_out: logic <NumOutput>;
+    var red_offload_data_out : flit_t<NumOutput>;
+
+    for r#in in 0..NumInput :gen_input {
+        for v in 0..NumVirtChannels :gen_virt_input {
+            var in_p: logic<common_cells::cc_pkg::idx_width(NumPhysChannels)>;
+            if NumPhysChannels == 1 :gen_single_phys {
+                assign in_p = '0;
+            } else if NumPhysChannels == NumVirtChannels :gen_virt_eq_phys {
+                assign in_p = v;
+            } else :gen_odd_phys {
+                initial {
+                    $fatal(1, "unimplemented");
+                }
+            }
+
+            #[sv("ungroup")]
+            inst i_stream_fifo: common_cells::cc_stream_fifo_optimal_wrap #(
+                Depth : InFifoDepth,
+                data_t: flit_t     ,
+            ) (
+                clk_i  : clk_i             ,
+                rst_ni : rst_ni            ,
+                clr_i  : 1'b0              ,
+                flush_i: 1'b0              ,
+                usage_o: _                 ,
+                data_i : data_i[r#in][in_p],
+                valid_i: valid_i[r#in][v]  ,
+                ready_o: ready_o[r#in][v]  ,
+                data_o : in_data[r#in][v]  ,
+                valid_o: in_valid[r#in][v] ,
+                ready_i: in_ready[r#in][v] ,
+            );
+
+            inst i_route_select: floo_route_select #(
+                NumRoutes   : NumOutput   ,
+                flit_t      : flit_t      ,
+                RouteAlgo   : RouteAlgo   ,
+                IdWidth     : IdWidth     ,
+                id_t        : id_t        ,
+                NumAddrRules: NumAddrRules,
+                addr_rule_t : addr_rule_t ,
+                EnMultiCast : EnMultiCast ,
+            ) (
+                clk_i         : clk_i                  ,
+                rst_ni        : rst_ni                 ,
+                test_enable_i : test_enable_i          ,
+                xy_id_i       : xy_id_i                ,
+                id_route_map_i: id_route_map_i         ,
+                channel_i     : in_data[r#in][v]       ,
+                valid_i       : in_valid[r#in][v]      ,
+                ready_i       : in_ready[r#in][v]      ,
+                channel_o     : in_routed_data[r#in][v],
+                route_sel_o   : route_mask[r#in][v]    ,
+                route_sel_id_o: _                      ,
+            );
+
+            if VcImpl == VcCredit :gen_credit_support {
+                assign credit_o[r#in][v]     = credit_gnt_q[r#in][v];
+                assign credit_gnt_d[r#in][v] = in_valid[r#in][v] & in_ready[r#in][v];
+                always_ff (clk_i, rst_ni) {
+                    if_reset {
+                        credit_gnt_q[r#in][v] = 1'b0;
+                    } else {
+                        credit_gnt_q[r#in][v] = credit_gnt_d[r#in][v];
+                    }
+                }
+            } else :gen_no_credit {
+                assign credit_o[r#in][v] = 1'b1;
+            }
+        }
+    }
+
+    var cross_valid: logic<NumInput, NumVirtChannels>;
+    var cross_ready: logic<NumInput, NumVirtChannels>;
+
+    var red_valid_in      : logic <NumInput, NumVirtChannels>           ;
+    var red_ready_in      : logic <NumInput, NumVirtChannels>           ;
+    var red_route_selected: logic <NumInput, NumVirtChannels, NumOutput>;
+    var red_data_in       : flit_t<NumInput, NumVirtChannels>           ;
+
+    var red_valid_out: logic <NumOutput, NumVirtChannels>;
+    var red_ready_out: logic <NumOutput, NumVirtChannels>;
+    var red_data_out : flit_t<NumOutput, NumVirtChannels>;
+
+    var red_expected_in_route    : logic<NumInput, NumVirtChannels, NumInput>            ;
+    var red_how_many_participants: logic<NumInput, NumVirtChannels, $clog2(NumInput + 1)>;
+    var red_single_member        : logic<NumInput, NumVirtChannels>                      ;
+    var offload_reduction        : logic<NumInput, NumVirtChannels>                      ;
+
+    if EnSequentialReduction :gen_offload_reduction_demux {
+        for r#in in 0..NumInput :gen_input {
+            for v in 0..NumVirtChannels :gen_virt_input {
+                inst i_gen_route_xymask: floo_route_xymask #(
+                    NumRoutes: NumInput ,
+                    flit_t   : flit_t   ,
+                    id_t     : id_t     ,
+                    FwdMode  : 0        ,
+                    RouteAlgo: RouteAlgo,
+                ) (
+                    channel_i  : in_routed_data[r#in][v]       ,
+                    xy_id_i    : xy_id_i                       ,
+                    route_sel_o: red_expected_in_route[r#in][v],
+                );
+
+                inst i_red_list_counter: common_cells::cc_popcount #(
+                    InputWidth: NumInput,
+                ) (
+                    data_i    : red_expected_in_route[r#in][v]    ,
+                    popcount_o: red_how_many_participants[r#in][v],
+                );
+                assign red_single_member[r#in][v] = (red_how_many_participants[r#in][v] <= 1);
+
+                assign offload_reduction[r#in][v] = (~red_single_member[r#in][v])
+                    & (is_seq_reduction_op(in_routed_data[r#in][v].hdr.collective_op));
+
+                var demux_valid_o: logic<2>;
+                assign {red_valid_in[r#in][v], cross_valid[r#in][v]} = demux_valid_o;
+
+                inst i_stream_demux: common_cells::cc_stream_demux #(
+                    NumOup: 2,
+                ) (
+                    inp_valid_i: in_valid[r#in][v]                            ,
+                    inp_ready_o: in_ready[r#in][v]                            ,
+                    oup_sel_i  : offload_reduction[r#in][v]                   ,
+                    oup_valid_o: demux_valid_o                                ,
+                    oup_ready_i: {red_ready_in[r#in][v], cross_ready[r#in][v]},
+                );
+                assign red_data_in[r#in][v]        = in_routed_data[r#in][v];
+                assign red_route_selected[r#in][v] = route_mask[r#in][v];
+            }
+        }
+    } else :gen_no_red_offload {
+        assign cross_valid           = in_valid;
+        assign in_ready              = cross_ready;
+        assign red_valid_in          = '0;
+        assign red_data_in           = '0;
+        assign red_route_selected    = '0;
+        assign red_expected_in_route = '0;
+    }
+
+    if EnSequentialReduction :gen_reduction_logic {
+        for r#in in 0..NumInput :gen_vc_reduction {
+            assign red_offload_valid_in[r#in]                   = red_valid_in[r#in][0];
+            assign red_ready_in[r#in][0]                        = red_offload_ready_in[r#in];
+            assign red_offload_data_in[r#in]                    = red_data_in[r#in][0];
+            assign red_offload_route_selected[r#in]             = red_route_selected[r#in][0];
+            assign red_offload_expected_in_route_loopback[r#in] = red_expected_in_route[r#in][0];
+        }
+        if NumVirtChannels >: 1 :gen_vc_red_ready_tied {
+            for r#in in 0..NumInput :gen_vc1_tied {
+                assign red_ready_in[r#in][1] = '0;
+            }
+        }
+
+        type RdData_t = logic<AxiCfgOffload.DataWidth>;
+        inst i_reduction_unit: floo_reduction_unit #(
+            NumInputs       : NumInput     ,
+            NumOutputs      : NumOutput    ,
+            flit_t          : flit_t       ,
+            hdr_t           : hdr_t        ,
+            id_t            : id_t         ,
+            reduction_data_t: RdData_t     ,
+            collect_op_t    : collect_op_t ,
+            RedCfg          : RedCfg       ,
+            AxiCfg          : AxiCfgOffload,
+        ) (
+            clk_i            : clk_i                                 ,
+            rst_ni           : rst_ni                                ,
+            xy_id_i          : xy_id_i                               ,
+            valid_i          : red_offload_valid_in                  ,
+            ready_o          : red_offload_ready_in                  ,
+            data_i           : red_offload_data_in                   ,
+            routed_out_mask_i: red_offload_route_selected            ,
+            in_mask_i        : red_offload_expected_in_route_loopback,
+            valid_o          : red_offload_valid_out                 ,
+            ready_i          : red_offload_ready_out                 ,
+            data_o           : red_offload_data_out                  ,
+            operation_o      : offload_req_o.req.op                  ,
+            operand1_o       : offload_req_o.req.operand1            ,
+            operand2_o       : offload_req_o.req.operand2            ,
+            operands_valid_o : offload_req_o.valid                   ,
+            operands_ready_i : offload_rsp_i.ready                   ,
+            result_i         : offload_rsp_i.rsp.result              ,
+            result_valid_i   : offload_rsp_i.valid                   ,
+            result_ready_o   : offload_req_o.ready                   ,
+        );
+
+        for r#out in 0..NumOutput :gen_output_virt_sel {
+            assign red_data_out[r#out][0]       = red_offload_data_out[r#out];
+            assign red_valid_out[r#out][0]      = red_offload_valid_out[r#out];
+            assign red_offload_ready_out[r#out] = red_ready_out[r#out][0];
+        }
+
+        if NumVirtChannels >: 1 :gen_vc_red_val_tied {
+            for r#out in 0..NumOutput :gen_out {
+                assign red_data_out[r#out][1]  = '0;
+                assign red_valid_out[r#out][1] = '0;
+            }
+        }
+    } else :gen_red_tied {
+        assign red_offload_valid_in                   = '0;
+        assign red_offload_ready_in                   = '0;
+        assign red_offload_data_in                    = '0;
+        assign red_offload_route_selected             = '0;
+        assign red_offload_expected_in_route_loopback = '0;
+        assign red_offload_valid_out                  = '0;
+        assign red_offload_ready_out                  = '0;
+        assign red_offload_data_out                   = '0;
+        assign red_data_out                           = '0;
+        assign red_valid_out                          = '0;
+        assign offload_req_o                          = '0;
+    }
+
+    var masked_valid           : logic<NumOutput, NumVirtChannels, NumInput>;
+    var masked_ready           : logic<NumOutput, NumVirtChannels, NumInput>;
+    var masked_valid_transposed: logic<NumInput, NumVirtChannels, NumOutput>;
+    var masked_ready_transposed: logic<NumInput, NumVirtChannels, NumOutput>;
+    var past_handshakes_q      : logic<NumInput, NumVirtChannels, NumOutput>;
+    var past_handshakes_d      : logic<NumInput, NumVirtChannels, NumOutput>;
+    var current_handshakes     : logic<NumInput, NumVirtChannels, NumOutput>;
+    var all_handshakes         : logic<NumInput, NumVirtChannels, NumOutput>;
+    var ignore_routes          : logic<NumInput, NumVirtChannels, NumOutput>;
+    var expected_handshakes    : logic<NumInput, NumVirtChannels, NumOutput>;
+
+    var masked_data: flit_t<NumOutput, NumVirtChannels, NumInput>;
+
+    for r#in in 0..NumInput :gen_hs_input {
+        for v in 0..NumVirtChannels :gen_hs_virt {
+            for r#out in 0..NumOutput :gen_hs_output {
+                if (NoLoopback && (r#in == r#out))
+                    || ((RouteAlgo == XYRouting) && XYRouteOpt && (r#in == South || r#in == North)
+                        && (r#out == East || r#out == West))
+                    || ((RouteAlgo == YXRouting) && XYRouteOpt && (r#in == East || r#in == West)
+                        && (r#out == North || r#out == South)) :gen_no_conn {
+                    assign masked_ready_transposed[r#in][v][r#out] = '0;
+                    assign masked_valid[r#out][v][r#in]            = '0;
+                    assign masked_data[r#out][v][r#in]             = '0;
+                } else :gen_conn {
+                    assign masked_ready_transposed[r#in][v][r#out] = masked_ready[r#out][v][r#in];
+                    assign masked_valid[r#out][v][r#in]            = cross_valid[r#in][v] & route_mask[r#in][v][r#out]
+                        & (!EnMultiCast || ~past_handshakes_q[r#in][v][r#out]);
+                    assign masked_data[r#out][v][r#in]             = in_routed_data[r#in][v];
+                }
+                assign masked_valid_transposed[r#in][v][r#out] = masked_valid[r#out][v][r#in];
+            }
+            if !EnMultiCast :gen_unicast {
+                assign cross_ready[r#in][v] = |(masked_ready_transposed[r#in][v] & route_mask[r#in][v]);
+            } else :gen_multicast {
+                assign current_handshakes[r#in][v] = masked_valid_transposed[r#in][v]
+                    & masked_ready_transposed[r#in][v];
+                assign past_handshakes_d[r#in][v]  = if (cross_ready[r#in][v] & cross_valid[r#in][v]) ?
+                    '0
+                :
+                    (past_handshakes_q[r#in][v] | current_handshakes[r#in][v])
+                ;
+                assign all_handshakes[r#in][v]     = past_handshakes_q[r#in][v] | current_handshakes[r#in][v];
+
+                assign ignore_routes[r#in][v]       = if NoLoopback ? (1 << r#in) : '0;
+                assign expected_handshakes[r#in][v] = route_mask[r#in][v] & ~ignore_routes[r#in][v];
+
+                assign cross_ready[r#in][v] = &(all_handshakes[r#in][v] | ~expected_handshakes[r#in][v]);
+            }
+        }
+    }
+
+    always_ff (clk_i, rst_ni) {
+        if_reset {
+            past_handshakes_q = '0;
+        } else {
+            past_handshakes_q = past_handshakes_d;
+        }
+    }
+
+    var merged_valid: logic <NumOutput, NumVirtChannels, LocalNumInputs>;
+    var merged_ready: logic <NumOutput, NumVirtChannels, LocalNumInputs>;
+    var merged_data : flit_t<NumOutput, NumVirtChannels, LocalNumInputs>;
+
+    if EnSequentialReduction :gen_assign_data_output {
+        for v in 0..NumVirtChannels :gen_con_virt {
+            for r#out in 0..NumOutput :gen_con_output {
+                assign merged_data[r#out][v]   = {red_data_out[r#out][v], masked_data[r#out][v]};
+                assign merged_valid[r#out][v]  = {red_valid_out[r#out][v], masked_valid[r#out][v]};
+                assign masked_ready[r#out][v]  = merged_ready[r#out][v][LocalNumInputs - 2:0];
+                assign red_ready_out[r#out][v] = merged_ready[r#out][v][LocalNumInputs - 1];
+            }
+        }
+    } else :gen_byp_mask {
+        assign merged_data  = masked_data;
+        assign merged_valid = masked_valid;
+        assign masked_ready = merged_ready;
+    }
+
+    var out_data          : flit_t<NumOutput, NumVirtChannels>;
+    var out_buffered_data : flit_t<NumOutput, NumVirtChannels>;
+    var out_valid         : logic <NumOutput, NumVirtChannels>;
+    var out_ready         : logic <NumOutput, NumVirtChannels>;
+    var out_buffered_valid: logic <NumOutput, NumVirtChannels>;
+    var out_buffered_ready: logic <NumOutput, NumVirtChannels>;
+
+    for r#out in 0..NumOutput :gen_output {
+        for v in 0..NumVirtChannels :gen_virt_output {
+            inst i_output_arbiter: floo_output_arbiter #(
+                NumRoutes           : LocalNumInputs      ,
+                NumParallelRedRoutes: NumParallelRedRoutes,
+                CollectOpCfg        : CollectiveCfg       ,
+                RouteAlgo           : RouteAlgo           ,
+                flit_t              : flit_t              ,
+                hdr_t               : hdr_t               ,
+                id_t                : id_t                ,
+                collect_op_t        : collect_op_t        ,
+                AxiCfg              : AxiCfgParallel      ,
+            ) (
+                clk_i  : clk_i                 ,
+                rst_ni : rst_ni                ,
+                valid_i: merged_valid[r#out][v],
+                ready_o: merged_ready[r#out][v],
+                data_i : merged_data[r#out][v] ,
+                xy_id_i: xy_id_i               ,
+                valid_o: out_valid[r#out][v]   ,
+                ready_i: out_ready[r#out][v]   ,
+                data_o : out_data[r#out][v]    ,
+            );
+
+            if OutFifoDepth >: 0 :gen_out_fifo {
+                #[sv("ungroup")]
+                inst i_stream_fifo: common_cells::cc_stream_fifo_optimal_wrap #(
+                    Depth : OutFifoDepth,
+                    data_t: flit_t      ,
+                ) (
+                    clk_i  : clk_i                       ,
+                    rst_ni : rst_ni                      ,
+                    clr_i  : 1'b0                        ,
+                    flush_i: 1'b0                        ,
+                    usage_o: _                           ,
+                    data_i : out_data[r#out][v]          ,
+                    valid_i: out_valid[r#out][v]         ,
+                    ready_o: out_ready[r#out][v]         ,
+                    data_o : out_buffered_data[r#out][v] ,
+                    valid_o: out_buffered_valid[r#out][v],
+                    ready_i: out_buffered_ready[r#out][v],
+                );
+            } else :gen_no_out_fifo {
+                assign out_buffered_data[r#out][v]  = out_data[r#out][v];
+                assign out_buffered_valid[r#out][v] = out_valid[r#out][v];
+                assign out_ready[r#out][v]          = out_buffered_ready[r#out][v];
+            }
+        }
+
+        inst i_vc_arbiter: floo_vc_arbiter #(
+            NumVirtChannels: NumVirtChannels,
+            flit_t         : flit_t         ,
+            NumPhysChannels: NumPhysChannels,
+            VcImpl         : VcImpl         ,
+        ) (
+            clk_i   : clk_i                    ,
+            rst_ni  : rst_ni                   ,
+            valid_i : out_buffered_valid[r#out],
+            ready_o : out_buffered_ready[r#out],
+            data_i  : out_buffered_data[r#out] ,
+            ready_i : ready_i[r#out]           ,
+            valid_o : valid_o[r#out]           ,
+            data_o  : data_o[r#out]            ,
+            credit_i: credit_i[r#out]          ,
+        );
+    }
+}

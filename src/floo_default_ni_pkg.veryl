@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: SHL-0.51
+
+package floo_default_ni_pkg {
+    struct id_t {
+        x      : logic<2>,
+        y      : logic<2>,
+        port_id: logic   ,
+    }
+
+    struct hdr_t {
+        rob_req        : logic               ,
+        rob_idx        : logic            <6>,
+        dst_id         : id_t                ,
+        collective_mask: id_t                ,
+        src_id         : id_t                ,
+        last           : logic               ,
+        atop           : logic               ,
+        axi_ch         : floo_pkg::nw_ch_e   ,
+        collective_op  : logic            <3>,
+    }
+
+    struct meta_buf_t {
+        id : axi::axi_default_pkg::id_t,
+        hdr: hdr_t                     ,
+    }
+
+    struct mask_sel_t {
+        offset : logic<32>,
+        len    : logic<32>,
+        base_id: logic<32>,
+    }
+
+    struct sam_idx_t {
+        id    : id_t      ,
+        mask_x: mask_sel_t,
+        mask_y: mask_sel_t,
+    }
+
+    struct sam_rule_t {
+        idx       : sam_idx_t    ,
+        start_addr: logic    <64>,
+        end_addr  : logic    <64>,
+    }
+
+    struct rob_meta_t {
+        id  : axi::axi_default_pkg::id_t  ,
+        user: axi::axi_default_pkg::user_t,
+        resp: axi::axi_pkg::resp_t        ,
+        last: logic                       ,
+    }
+
+    const AxiCfgN   : floo_pkg::axi_cfg_t = floo_pkg::axi_cfg_t'{
+        AddrWidth : 64,
+        DataWidth : 64,
+        UserWidth : 1 ,
+        InIdWidth : 4 ,
+        OutIdWidth: 4
+    };
+    const AxiCfgW   : floo_pkg::axi_cfg_t = floo_pkg::axi_cfg_t'{
+        AddrWidth : 64 ,
+        DataWidth : 512,
+        UserWidth : 1  ,
+        InIdWidth : 4  ,
+        OutIdWidth: 4
+    };
+    const AxiCfgJoin: floo_pkg::axi_cfg_t = floo_pkg::axi_cfg_t'{
+        AddrWidth : 64 ,
+        DataWidth : 512,
+        UserWidth : 1  ,
+        InIdWidth : 5  ,
+        OutIdWidth: 5
+    };
+}

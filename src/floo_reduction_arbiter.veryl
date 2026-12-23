@@ -1,0 +1,199 @@
+// Copyright 2025 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+//
+// Author: Chen Wu <chenwu@student.ethz.ch>
+//         Lorenzo Leone <lleone@iis.ee.ethz.ch>
+//         Raphael Roth <raroth@student.ethz.ch>
+//
+// This module performs parallel reduction operations:
+// - CollectB: Reduction of B responses required for multicast support
+// - LsbAnd: Reduction of the LSB of the data field, used for synchronization
+// - SelectAW: Merging of incoming AW flits for the synchronization mechanism
+//
+// This module is not AXI-agnostic, as reduction requires extracting and
+// operating specifically on the data portion of the flit.
+// Ported to Veryl from hw/floo_reduction_arbiter.sv at pulp-platform/FlooNoC@c48b6456079b634ccce94231f619bf5990d18331.
+
+module floo_reduction_arbiter #(
+    param NumRoutes   : u32                           = 5                                    ,
+    param CollectOpCfg: floo_pkg::collect_op_be_cfg_t = floo_pkg::CollectiveSupportDefaultCfg,
+    param RouteAlgo   : floo_pkg::route_algo_e        = floo_pkg::route_algo_e::XYRouting    ,
+    param flit_t      : type                          = floo_default_router_pkg::flit_t      ,
+    param hdr_t       : type                          = floo_default_router_pkg::hdr_t       ,
+    param id_t        : type                          = floo_default_router_pkg::id_t        ,
+    param collect_op_t: type                          = logic                                ,
+    param AxiCfg      : floo_pkg::axi_cfg_t           = floo_default_router_pkg::AxiCfg      ,
+) (
+    xy_id_i: input  id_t             ,
+    valid_i: input  logic <NumRoutes>,
+    ready_o: output logic <NumRoutes>,
+    data_i : input  flit_t<NumRoutes>,
+    valid_o: output logic            ,
+    ready_i: input  logic            ,
+    data_o : output flit_t           ,
+) {
+    import floo_pkg::*;
+    import floo_pkg::collect_reserved_op_e::*;
+
+    type axi_in_id_t = logic<common_cells::cc_pkg::iomsb(AxiCfg.InIdWidth) + 1>;
+    type axi_user_t  = logic<common_cells::cc_pkg::iomsb(AxiCfg.UserWidth) + 1>;
+    type axi_data_t  = logic<AxiCfg.DataWidth>                                 ;
+    type axi_strb_t  = logic<AxiCfg.DataWidth / 8>                             ;
+
+    struct axi_in_w_chan_t {
+        data: axi_data_t,
+        strb: axi_strb_t,
+        last: logic     ,
+        user: axi_user_t,
+    }
+
+    struct axi_in_b_chan_t {
+        id  : axi_in_id_t         ,
+        resp: axi::axi_pkg::resp_t,
+        user: axi_user_t          ,
+    }
+
+    struct floo_axi_w_flit_t {
+        hdr    : hdr_t                                                                         ,
+        payload: axi_in_w_chan_t                                                               ,
+        rsvd   : logic          <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiW)>,
+    }
+
+    struct floo_axi_b_flit_t {
+        hdr    : hdr_t                                                                         ,
+        payload: axi_in_b_chan_t                                                               ,
+        rsvd   : logic          <floo_pkg::get_axi_rsvd_bits(AxiCfg, floo_pkg::axi_ch_e::AxiB)>,
+    }
+
+    var data_forward_flit: flit_t;
+    var data_collectB    : flit_t;
+    var data_LSBAnd      : flit_t;
+
+    var incoming_red_op: collect_op_t;
+
+    var r#lsb: logic   ;
+    var resp : logic<2>;
+
+    var in_route_mask: logic<NumRoutes, NumRoutes>;
+    var red_valid_in : logic<NumRoutes>           ;
+    var ready_out    : logic<NumRoutes, NumRoutes>;
+
+    type arb_idx_t = logic    <common_cells::cc_pkg::idx_width(NumRoutes)>;
+    var input_sel: arb_idx_t                                            ;
+
+    assign ready_o = ready_out[input_sel];
+    for i in 0..NumRoutes :gen_invalid_data {
+        inst i_route_xymask: floo_route_xymask #(
+            NumRoutes: NumRoutes,
+            flit_t   : flit_t   ,
+            id_t     : id_t     ,
+            FwdMode  : 0        ,
+            RouteAlgo: RouteAlgo,
+        ) (
+            channel_i  : data_i[i]       ,
+            xy_id_i    : xy_id_i         ,
+            route_sel_o: in_route_mask[i],
+        );
+
+        inst i_reduction_sync: floo_reduction_sync #(
+            NumRoutes: NumRoutes,
+            arb_idx_t: arb_idx_t,
+            flit_t   : flit_t   ,
+        ) (
+            sel_i          : i as arb_idx_t  ,
+            data_i         : data_i          ,
+            valid_i        : valid_i         ,
+            ready_o        : ready_out[i]    ,
+            valid_o        : red_valid_in[i] ,
+            ready_i        : ready_i         ,
+            in_route_mask_i: in_route_mask[i],
+        );
+    }
+
+    inst i_lzc: common_cells::cc_lzc #(
+        Width: NumRoutes                                              ,
+        Mode : common_cells::cc_pkg::lzc_mode_e::LZC_TRAILING_ZERO_CNT,
+    ) (
+        in_i   : red_valid_in,
+        cnt_o  : input_sel   ,
+        empty_o: _           ,
+    );
+
+    assign incoming_red_op = data_i[input_sel].hdr.collective_op;
+
+    always_comb {
+        data_collectB = data_i[input_sel];
+        resp          = '0;
+        for i in 0..NumRoutes {
+            if in_route_mask[input_sel][i] {
+                resp = extractAxiBResp(data_i[i]);
+                if resp == axi::axi_pkg::RESP_SLVERR {
+                    data_collectB = data_i[i];
+                    break;
+                }
+            }
+        }
+    }
+
+    always_comb {
+        data_forward_flit = '0;
+        if CollectOpCfg.EnLsbAnd {
+            data_forward_flit = data_i[input_sel];
+        }
+    }
+
+    always_comb {
+        data_LSBAnd = '0;
+        if CollectOpCfg.EnLsbAnd {
+            data_LSBAnd = data_i[input_sel];
+            r#lsb       = 1'b1;
+            for i in 0..NumRoutes {
+                if in_route_mask[input_sel][i] {
+                    var axi_w_data: axi_data_t;
+                    axi_w_data =  extractAxiWData(data_i[i]);
+                    r#lsb      &= axi_w_data[0];
+                }
+            }
+            data_LSBAnd = insertAxiWlsb(data_LSBAnd, r#lsb);
+        }
+    }
+
+    always_comb {
+        data_o = '0;
+        case {incoming_red_op, 1'b1} {
+            {SelectAW, CollectOpCfg.EnLsbAnd}: data_o = data_forward_flit;
+            {LsbAnd, CollectOpCfg.EnLsbAnd}  : data_o = data_LSBAnd;
+            {CollectB, 1'b1}                 : data_o = data_collectB;
+            default                          : {}
+        }
+    }
+
+    assign valid_o = red_valid_in[input_sel];
+
+    function insertAxiWlsb (
+        metadata: input flit_t,
+        data    : input logic ,
+    ) -> flit_t {
+        var w_flit                : floo_axi_w_flit_t;
+        w_flit                 = metadata as floo_axi_w_flit_t;
+        w_flit.payload.data[0] = data;
+        return w_flit as flit_t;
+    }
+
+    function extractAxiWData (
+        metadata: input flit_t,
+    ) -> axi_data_t {
+        var w_flit: floo_axi_w_flit_t;
+        w_flit = metadata as floo_axi_w_flit_t;
+        return w_flit.payload.data;
+    }
+
+    function extractAxiBResp (
+        metadata: input flit_t,
+    ) -> axi::axi_pkg::resp_t {
+        var b_flit: floo_axi_b_flit_t;
+        b_flit = metadata as floo_axi_b_flit_t;
+        return b_flit.payload.resp;
+    }
+}
